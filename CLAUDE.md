@@ -97,6 +97,10 @@ first and dropped; see "Findings" below.
   short lease while handling, so duplicates and parallel deliveries are handled
   once. A crash between handling and marking means one more handling
   (at-least-once). IDs are kept 15 days, longer than SQS keeps any message.
+- If the consumer's database is down, the consumer pauses receiving until it
+  answers (checked every 5 s), so waiting messages keep their deliveries
+  instead of ending in the DLQ. Only a message received as the outage starts
+  uses one delivery.
 - Event data must contain every required field (`RespectRequiredConstructor
   Parameters`, `RespectNullableAnnotations`); unknown fields are ignored, so new
   optional fields are backward compatible.
@@ -106,9 +110,11 @@ first and dropped; see "Findings" below.
 - CloudEvents 1.0 JSON (`id`, `type` such as `booking.confirmed.v1`, `source`,
   `time`, `data` in camelCase), SNS raw delivery.
 - Topic `booking-events`; queues `notifications-booking-events` and
-  `reporting-booking-events`, each with `-dlq` (14-day retention). Each
-  subscription filters on the body's `type` and has an SNS redrive policy to the
-  same DLQ for events SNS cannot deliver.
+  `reporting-booking-events`, each with `-dlq`. Queues and DLQs keep messages
+  14 days (the SQS maximum; the default is 4). Each subscription filters on the
+  body's `type` and has an SNS redrive policy to the same DLQ, so a DLQ holds
+  both events SNS could not deliver and events the consumer could not handle.
+  Topics cannot have a DLQ; the outbox covers failed publishes.
 - Each consumer owns its queue, DLQ and subscription. In Development with
   `Aws:AutoProvision`, `LocalAwsProvisioner` creates them at startup (and each
   app runs its SQL scripts); on real AWS Terraform and the migration step do.
@@ -122,13 +128,14 @@ Set `FailureDemo:FailPnrPrefix` to `FAIL` in
 `FAIL01` (see `Booking.Api.http`), watch the retries and the DLQ, clear the
 setting, then start a move task to replay.
 
-### Findings (verified live, 10 scenarios)
+### Findings (verified live, 11 scenarios)
 
 All pass: fan-out; one consumer down; broker paused (202 in ~0.4 s, delivered
 5 s after recovery); retry backoff to the DLQ in ~61 s and replay; duplicate
 delivery and republish dropped; malformed messages to the DLQ; SNS filter drops
 other types; 12 parallel calls per PNR give one event; MySQL down gives 503;
-emulator restart with events waiting in the outbox.
+emulator restart with events waiting in the outbox; consumer database down
+for 100 s (consumers paused, nothing in the DLQ, all handled after recovery).
 
 Why not Wolverine 6.68 (tried first): its CloudEvents writer dead-lettered
 events reloaded from the outbox; unreadable messages were copied to the DLQ but
@@ -143,8 +150,17 @@ NextToken"), so locally topic ARNs come from `CreateTopic`.
 
 - OpenTelemetry: one trace from the API call to each consumer.
 - xUnit tests (CloudEvent parsing, IDs, backoff; Testcontainers for the SQL).
-- For production: alarms on DLQ depth and on the relay's "still unpublished"
-  error.
+- For production (outside this code):
+  - CloudWatch alarms on DLQ depth (`ApproximateNumberOfMessagesVisible` > 0)
+    and on the relay's "still unpublished" error. Without the DLQ alarm, dead
+    letters expire unseen after 14 days: the one remaining way to lose events.
+  - Multi-AZ MySQL with backups: unpublished events live in the outbox.
+  - IAM: the API may only publish to its topic; each worker may only read
+    its own queue.
+  - Raise events in the booking service's own transaction, not from an open
+    HTTP endpoint; any HTTP trigger needs authentication.
+  - On a repeated event with different data, return 409 instead of silently
+    keeping the first version (the event ID depends only on type and PNR).
 
 ## Conventions
 

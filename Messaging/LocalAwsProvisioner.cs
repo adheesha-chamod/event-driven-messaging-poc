@@ -51,7 +51,7 @@ internal sealed class LocalAwsProvisioner(
         var deadLetterArn = await GetQueueArnAsync(deadLetterUrl, ct);
         await sqs.SetQueueAttributesAsync(deadLetterUrl, new Dictionary<string, string>
         {
-            [QueueAttributeName.MessageRetentionPeriod] = ((int)Topology.DeadLetterRetention.TotalSeconds).ToString(),
+            [QueueAttributeName.MessageRetentionPeriod] = ((int)Topology.MessageRetention.TotalSeconds).ToString(),
             // SNS writes here directly when it cannot deliver to the main queue.
             [QueueAttributeName.Policy] = AllowTopicToSend(deadLetterArn, topicArn)
         }, ct);
@@ -61,6 +61,7 @@ internal sealed class LocalAwsProvisioner(
         await sqs.SetQueueAttributesAsync(queueUrl, new Dictionary<string, string>
         {
             [QueueAttributeName.VisibilityTimeout] = ((int)Topology.VisibilityTimeout.TotalSeconds).ToString(),
+            [QueueAttributeName.MessageRetentionPeriod] = ((int)Topology.MessageRetention.TotalSeconds).ToString(),
             [QueueAttributeName.RedrivePolicy] = JsonSerializer.Serialize(new
             {
                 deadLetterTargetArn = deadLetterArn,

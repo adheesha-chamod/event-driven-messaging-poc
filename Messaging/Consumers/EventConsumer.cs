@@ -3,6 +3,7 @@ using Amazon.SQS.Model;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using MySqlConnector;
 
 namespace Messaging.Consumers;
 
@@ -25,6 +26,13 @@ public sealed record EventContext(string EventId, string EventType, string Sourc
 /// message to the dead-letter queue, from where it can be moved back to replay.
 /// Malformed messages take the same path. Each event ID is handled once (see
 /// <see cref="ProcessedEvents"/>).
+/// <para>
+/// If the consumer's database is unreachable, that is an outage, not a bad
+/// message: the consumer stops receiving until the database answers again, so
+/// waiting messages do not use up their deliveries and end in the dead-letter
+/// queue. SQS counts every receive, so a message received just as the outage
+/// starts still uses one delivery.
+/// </para>
 /// </remarks>
 public sealed class EventConsumer<TEvent, THandler>(
     string queue,
@@ -36,6 +44,9 @@ public sealed class EventConsumer<TEvent, THandler>(
 {
     private static readonly string EventType = CloudEvent.TypeOf(typeof(TEvent));
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromHours(1);
+    private static readonly TimeSpan DatabaseCheckInterval = TimeSpan.FromSeconds(5);
+
+    private volatile bool _databaseDown;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -46,6 +57,12 @@ public sealed class EventConsumer<TEvent, THandler>(
         {
             try
             {
+                if (_databaseDown && !await DatabaseIsBackAsync(stoppingToken))
+                {
+                    await Task.Delay(DatabaseCheckInterval, stoppingToken);
+                    continue;
+                }
+
                 queueUrl ??= (await sqs.GetQueueUrlAsync(queue, stoppingToken)).QueueUrl;
 
                 var response = await sqs.ReceiveMessageAsync(new ReceiveMessageRequest
@@ -143,8 +160,62 @@ public sealed class EventConsumer<TEvent, THandler>(
         }
         catch (Exception e)
         {
+            if (e is MySqlException && !await DatabaseAnswersAsync(stoppingToken))
+            {
+                // The database is down: pause receiving and give the message back
+                // without the retry backoff. Its claim, if any, expires on its own.
+                if (!_databaseDown)
+                {
+                    _databaseDown = true;
+                    logger.LogError(e, "Database for {Queue} is unreachable; pausing until it answers", queue);
+                }
+
+                await SetVisibilityAsync(queueUrl, message, Topology.FirstRetryDelay, stoppingToken);
+                return;
+            }
+
+            // A database error while the database answers (for example a bad
+            // query in a handler) is a failure of this message, like any other.
             await ReleaseAsync(claimedEventId);
             await RetryLaterAsync(queueUrl, message, delivery, e, stoppingToken);
+        }
+    }
+
+    private async Task<bool> DatabaseAnswersAsync(CancellationToken ct)
+    {
+        try
+        {
+            await processedEvents.PingAsync(ct);
+            return true;
+        }
+        catch (Exception) when (!ct.IsCancellationRequested)
+        {
+            return false;
+        }
+    }
+
+    private async Task<bool> DatabaseIsBackAsync(CancellationToken ct)
+    {
+        if (!await DatabaseAnswersAsync(ct))
+        {
+            return false;
+        }
+
+        _databaseDown = false;
+        logger.LogInformation("Database for {Queue} is back; receiving again", queue);
+        return true;
+    }
+
+    private async Task SetVisibilityAsync(string queueUrl, Message message, TimeSpan delay, CancellationToken ct)
+    {
+        try
+        {
+            await sqs.ChangeMessageVisibilityAsync(queueUrl, message.ReceiptHandle, (int)delay.TotalSeconds, ct);
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested)
+        {
+            // The message still reappears, after the queue's visibility timeout.
+            logger.LogWarning(e, "Could not change the visibility of message {MessageId}", message.MessageId);
         }
     }
 
@@ -164,15 +235,7 @@ public sealed class EventConsumer<TEvent, THandler>(
                 message.MessageId, queue, delivery, Topology.MaxReceiveCount, error.Message, delay);
         }
 
-        try
-        {
-            await sqs.ChangeMessageVisibilityAsync(queueUrl, message.ReceiptHandle, (int)delay.TotalSeconds, ct);
-        }
-        catch (Exception e)
-        {
-            // The message still reappears, after the queue's visibility timeout.
-            logger.LogWarning(e, "Could not set the retry delay for message {MessageId}", message.MessageId);
-        }
+        await SetVisibilityAsync(queueUrl, message, delay, ct);
     }
 
     private async Task ReleaseAsync(string? eventId)

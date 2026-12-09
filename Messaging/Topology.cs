@@ -42,8 +42,12 @@ public static class Topology
     /// </summary>
     public static readonly TimeSpan ProcessedEventRetention = TimeSpan.FromDays(15);
 
-    /// <summary>How long dead-lettered messages are kept (the SQS maximum).</summary>
-    public static readonly TimeSpan DeadLetterRetention = TimeSpan.FromDays(14);
+    /// <summary>
+    /// How long queues and dead-letter queues keep a message: the SQS maximum
+    /// (the default is 4 days), so a consumer can be down for up to 14 days
+    /// without losing events.
+    /// </summary>
+    public static readonly TimeSpan MessageRetention = TimeSpan.FromDays(14);
 
     /// <summary>
     /// The wait before redelivery after the given failed delivery: 4 s after the

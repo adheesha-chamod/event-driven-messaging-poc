@@ -85,6 +85,13 @@ public sealed class ProcessedEvents(MySqlDataSource dataSource)
             ct, ("@id", eventId));
     }
 
+    /// <summary>Throws if the database cannot be reached.</summary>
+    public async Task PingAsync(CancellationToken ct)
+    {
+        await using var connection = await dataSource.OpenConnectionAsync(ct);
+        await ExecuteAsync(connection, "SELECT 1", ct);
+    }
+
     public async Task<int> DeleteExpiredAsync(CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
