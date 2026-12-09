@@ -28,13 +28,22 @@ dotnet build EventDriven.Messaging.Poc.slnx
 dotnet run --project src/Booking.Api      # http://localhost:5000
 dotnet run --project src/Notifications.Worker
 dotnet run --project src/Reporting.Worker
+dotnet test --solution EventDriven.Messaging.Poc.slnx  # all tests; needs Docker (Testcontainers MySQL)
+dotnet test --project tests/Messaging.Tests --filter-class Messaging.Tests.EventConsumerTests
 ```
 
 Each app reads `appsettings.Development.json` (MySQL, emulator settings), so run
 it with its launch profile, as above, not `--no-launch-profile`. Restart the
 apps after restarting the emulator: its keys and CA change on every start.
 
-There is no test project yet.
+Tests are xUnit v3 on Microsoft Testing Platform (`global.json` opts
+`dotnet test` into it, so filters are `--filter-class`, `--filter-method`, not
+`--filter`). They start their own `mysql:8.4` container (one per run, a fresh
+database per test class) and replace SNS/SQS with NSubstitute stand-ins, so
+they need Docker but not the AWS Emulator. `Messaging` exposes internals to the
+test projects (`InternalsVisibleTo`); the API tests link
+`tests/Messaging.Tests/MySqlFixture.cs`. Some tests wait out real delays
+(handler timeout, relay backoff), so a full run takes about a minute.
 
 ## Local infrastructure (`docker-compose.yml`)
 
@@ -60,7 +69,7 @@ There is no test project yet.
 
 ## Architecture
 
-Projects are in `src/` (tests will go in `tests/`). `Directory.Build.props`
+Projects are in `src/`, tests in `tests/`. `Directory.Build.props`
 sets the target framework, nullable and implicit usings for all of them;
 `Directory.Packages.props` holds every package version (central package
 management), so a `PackageReference` has no `Version`.
@@ -154,7 +163,6 @@ NextToken"), so locally topic ARNs come from `CreateTopic`.
 ### Still to build
 
 - OpenTelemetry: one trace from the API call to each consumer.
-- xUnit tests (CloudEvent parsing, IDs, backoff; Testcontainers for the SQL).
 - For production (outside this code):
   - CloudWatch alarms on DLQ depth (`ApproximateNumberOfMessagesVisible` > 0)
     and on the relay's "still unpublished" error. Without the DLQ alarm, dead
