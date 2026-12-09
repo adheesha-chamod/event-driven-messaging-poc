@@ -1,4 +1,4 @@
-namespace Orders.Api;
+namespace Booking.Api;
 
 public class Program
 {
