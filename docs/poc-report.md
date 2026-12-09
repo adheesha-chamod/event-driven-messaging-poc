@@ -1,0 +1,512 @@
+# Proof of Concept Report: Event-Driven Messaging on AWS (SNS and SQS)
+
+| | |
+|---|---|
+| **Status** | Draft for review |
+| **Date** | 9 December 2026 |
+| **Prepared by** | Adheesha Chamod |
+| **Reviewers** | _(names)_ |
+| **Code** | This repository ([README](../README.md) explains how to run it) |
+
+---
+
+## 1. Executive summary
+
+**Goal.** Prove that .NET services can exchange business events through AWS
+in a way that is ready for production: no event is lost, failures are retried
+and then set aside for replay, duplicates are handled once, and one slow or
+failed consumer never affects the others or the caller.
+
+**What was built.** A booking API that raises a "booking confirmed" event, and
+two worker services that receive it. Events go through a transactional
+outbox, an Amazon SNS topic and one Amazon SQS queue per consumer, each with a
+dead-letter queue (DLQ). Everything ran locally against an AWS emulator and
+MySQL.
+
+**Result.** All success criteria were met.
+
+- **12 scenarios** were run live and all passed, including a broker
+  outage, a consumer outage, a database outage, malformed messages, duplicate
+  and parallel requests, and replay from the DLQ.
+- **107 automated tests** cover the same behaviour and all pass.
+- **Cost** is low: about **$5 a month at 1 million events**, and about
+  **$42 a month at 10 million**, at AWS list prices (section 10).
+
+**Main findings.**
+
+1. **SNS + SQS (standard) is the recommended option.** It meets every
+   requirement and costs far less than a broker that runs all the time.
+   FIFO, EventBridge, Kafka (MSK) and RabbitMQ (Amazon MQ) were compared
+   (section 7).
+2. **Wolverine should not be used** for this. It was tried first and showed
+   five defects that break the delivery guarantees (section 6). The POC uses
+   the official AWS SDK and plain SQL instead: about 1,350 lines of shared code,
+   comments included.
+3. **The POC ran on an emulator, not on real AWS.** One short check on a real
+   AWS sandbox account is the most important next step (section 10).
+
+**Decisions needed** from reviewers are listed in section 11.
+
+---
+
+## 2. Background and objectives
+
+The target platform is moving to an event-driven design: services share facts
+(such as "booking confirmed") through an event bus, instead of calling each
+other directly. The agreed rules for the event bus are:
+
+- An event is saved together with the change it describes, so it is never lost.
+- Each subscriber has its own queue, so one slow subscriber never blocks the
+  others or the booking.
+- Each event has a unique ID, type, version and time, and carries only IDs and
+  key facts.
+- Subscribers skip an event they have already processed.
+- Failed messages are retried with growing delays, then go to a dead-letter
+  queue, raise an alert and can be replayed.
+
+### Objectives
+
+| # | Objective |
+|---|---|
+| O1 | Show that no accepted event is lost, even while the broker or a consumer is down. |
+| O2 | Show retries with exponential backoff, a maximum wait of about one minute, then a dead-letter queue and replay. |
+| O3 | Show that duplicates (repeated requests, redeliveries, replays) are handled once. |
+| O4 | Show that consumers are isolated from each other and from the caller. |
+| O5 | Choose libraries that can go to production unchanged. |
+| O6 | Compare the alternatives and estimate the cost. |
+
+### Scope
+
+| In scope | Out of scope |
+|---|---|
+| Publishing, delivery, retries, DLQ, replay, idempotency | Real business logic (the workers only log) |
+| One event type (`booking.confirmed.v1`), two consumers | The full event catalogue |
+| Local run with MySQL and an AWS emulator | Real AWS, Terraform, CI/CD |
+| Failure testing and automated tests | Load and performance testing |
+| Cost estimate at list prices | Security hardening, authentication, tracing |
+
+---
+
+## 3. Success criteria and results
+
+| # | Criterion | Result |
+|---|---|---|
+| S1 | An event accepted by the API (HTTP 202) is delivered to every consumer, even if SNS or a consumer was down at the time. | **Met** (scenarios 2, 3, 11) |
+| S2 | A failing event is retried after 4, 8, 16 and 32 seconds, then moved to the DLQ after about one minute. | **Met**: in the DLQ 61 s after the request (scenario 5) |
+| S3 | An event in the DLQ can be replayed and is then handled once. | **Met** (scenario 6) |
+| S4 | Repeated requests, redeliveries and parallel requests produce one event and one handling. | **Met** (scenarios 1, 6, 8, 9) |
+| S5 | A malformed or unexpected message never reaches the handler and ends in the DLQ. | **Met** (scenario 7) |
+| S6 | A failure in one consumer has no effect on the other consumer or on the API. | **Met** (scenarios 2, 5) |
+| S7 | All dependencies are production-grade and supported. | **Met**: official AWS SDK, MySqlConnector, Microsoft.Extensions |
+
+---
+
+## 4. Solution tested
+
+### 4.1 Flow
+
+```mermaid
+flowchart LR
+    client([Caller]) -->|"POST confirmation"| api[Booking API]
+    api -->|"1 save event<br/>(same transaction)"| outbox[("Outbox table<br/>MySQL")]
+    api -->|202 Accepted| client
+    outbox -->|"2 read pending events"| relay[Outbox relay]
+    relay -->|"3 publish"| sns{{SNS topic<br/>booking-events}}
+    sns -->|"4 copy, filtered by type"| q1[[Notifications queue]]
+    sns -->|"4 copy, filtered by type"| q2[[Reporting queue]]
+    q1 -->|"5 receive"| w1[Notifications worker]
+    q2 -->|"5 receive"| w2[Reporting worker]
+    q1 -.->|after 5 failed deliveries| d1[[Notifications DLQ]]
+    q2 -.->|after 5 failed deliveries| d2[[Reporting DLQ]]
+    d1 -.->|replay| q1
+    d2 -.->|replay| q2
+    w1 <-->|"6 check and record ID"| p1[("Processed events<br/>own database")]
+    w2 <-->|"6 check and record ID"| p2[("Processed events<br/>own database")]
+```
+
+1. The API saves the event in an **outbox table** in its own database, in the
+   same transaction as the business change, and answers **202**. It does not
+   wait for AWS.
+2. A background **relay** reads unsent events and publishes them to SNS. If
+   SNS is down it retries with growing delays (1 s, 2 s, 4 s … up to 60 s)
+   until SNS accepts the event. It never drops an event.
+3. **SNS** copies each event to every subscribed queue whose filter matches the
+   event type (fan-out).
+4. Each **SQS queue** holds its copy until its worker has handled it. The
+   worker deletes a message only after success.
+5. On failure the message is hidden for 4, 8, 16, then 32 seconds. After the
+   5th failed delivery SQS moves it to that queue's **DLQ**, where it stays 14
+   days and can be moved back to replay it.
+6. Each worker records handled event IDs in its own database, so a duplicate is
+   recognised and skipped.
+
+### 4.2 Retry timeline for one failing event
+
+| Delivery | Fails at | Then waits | Next delivery at |
+|---|---|---|---|
+| 1 | 0 s | 4 s | 4 s |
+| 2 | 4 s | 8 s | 12 s |
+| 3 | 12 s | 16 s | 28 s |
+| 4 | 28 s | 32 s | 60 s |
+| 5 | 60 s | none | Moved to the DLQ |
+
+### 4.3 Key design choices
+
+| Choice | Why |
+|---|---|
+| **Transactional outbox** | Publishing to a broker cannot be part of a database transaction. Saving the event with the change, then publishing it in the background, is the standard way to never lose an event or publish one for a change that was rolled back.<sup>[[1]](#appendix-c-sources)</sup> |
+| **Deterministic event ID** (UUID v5<sup>[[2]](#appendix-c-sources)</sup> of event type + business key) | A retried request produces the same ID, so it is saved once, and a republished event keeps its ID, so consumers skip it. |
+| **SNS topic, one SQS queue per consumer** | Each consumer gets its own copy, its own retry state and its own DLQ. Adding a consumer never changes the producer. |
+| **Per-message backoff in the consumer** | SQS only retries at a fixed interval by default (the queue's visibility timeout).<sup>[[3]](#appendix-c-sources)</sup> The consumer changes each failed message's visibility to give 4, 8, 16, 32 s. |
+| **Idempotency table per consumer** | SNS and SQS deliver at least once. The table, with a short lease while handling, makes duplicates and parallel deliveries harmless. |
+| **CloudEvents 1.0 JSON** | An open, language-neutral event format.<sup>[[4]](#appendix-c-sources)</sup> Any consumer can read it, not only .NET. |
+| **Strict reading, unknown fields ignored** | A message missing a required field is rejected instead of handled with empty values. New optional fields do not break old consumers. |
+| **Raw delivery and filter on event type** | Queues receive the event itself, not an SNS wrapper,<sup>[[5]](#appendix-c-sources)</sup> and only the types each consumer handles.<sup>[[6]](#appendix-c-sources)</sup> |
+
+### 4.4 Technology
+
+| Area | Used |
+|---|---|
+| Runtime | .NET 10 |
+| AWS | Official AWS SDK for .NET v4 (SNS, SQS) |
+| Database | MySQL 8.4 with MySqlConnector (plain SQL, no ORM) |
+| Local AWS | A local AWS emulator in Docker (SNS, SQS, SigV4, queue policies) |
+| Tests | xUnit v3, Testcontainers (MySQL), NSubstitute |
+
+---
+
+## 5. Test results
+
+### 5.1 Live scenarios
+
+Run by hand against the running services, emulator and MySQL.
+
+| # | Scenario | Expected | Observed | Result |
+|---|---|---|---|---|
+| 1 | Confirm a booking; then send the same request again | Both consumers handle it once; the repeat returns the same event ID and publishes nothing | As expected | Pass |
+| 2 | One consumer stopped while an event is raised | The other consumer handles it; the stopped one handles it after restart | As expected | Pass |
+| 3 | SNS paused (broker down) while an event is raised | API still answers 202; relay retries; delivered after SNS returns | 202 in 0.36 s; delivered 5 s after SNS returned | Pass |
+| 4 | Invalid request (bad PNR, amount, currency) | 400, nothing saved | As expected | Pass |
+| 5 | Consumer handler keeps failing | Retries after 4, 8, 16, 32 s, then DLQ; other consumer unaffected | Retries exactly at those delays; in the DLQ 61 s after the request | Pass |
+| 6 | Replay from the DLQ after fixing the cause; then deliver it again | Handled once; the second copy is skipped as a duplicate | As expected | Pass |
+| 7 | Malformed messages: bad JSON, missing field, null field, wrong type | Never handled; each ends in the DLQ | All four in the DLQ after 5 deliveries | Pass |
+| 8 | 12 parallel requests for the same booking, 3 bookings | One event per booking | 12 × 202, exactly 1 new event per booking | Pass |
+| 9 | Event republished from the outbox | Consumers skip it | Skipped as duplicate | Pass |
+| 10 | API database down | API answers 503 (nothing saved, caller retries) | As expected; normal again once MySQL returned | Pass |
+| 11 | Emulator restarted with events waiting in the outbox | Events delivered after restart, none lost | Both waiting events delivered | Pass |
+| 12 | Consumer database down for 100 s (longer than the retry window) | Consumer pauses; no message used up or sent to the DLQ; all handled after recovery | Paused, DLQs empty, all 3 events handled once | Pass |
+
+> Scenario 12 was added after a gap was found (section 8.1).
+
+### 5.2 Automated tests
+
+**107 tests, all passing** (about 68 s for a full run). They start their own
+MySQL container and replace SNS and SQS with test doubles.
+
+| Area | Examples of what is covered |
+|---|---|
+| Event format | Reference UUID v5 values, round trip, every malformed case, unknown fields ignored, non-ASCII text |
+| Retry rules | Each backoff delay, total one minute, retention outlives every message |
+| Outbox and relay | Saving, repeat and parallel saves, rollback and commit, SNS failure then recovery, clean-up by age, database down |
+| Consumer | Success, duplicate, failure at every delivery, handler timeout, malformed messages, wrong event type, in-progress and crashed deliveries, database outage |
+| Booking API | 202, repeat and parallel calls, validation, SNS down, database down |
+
+---
+
+## 6. Wolverine evaluation
+
+### 6.1 What Wolverine is
+
+Wolverine<sup>[[7]](#appendix-c-sources)</sup> is an open-source .NET framework
+for handling commands and messages, inside one service and between services.
+Instead of calling a broker's SDK directly, a service writes plain handler
+methods, and Wolverine does the rest:
+
+| Wolverine feature | What it does | How this POC does it instead |
+|---|---|---|
+| Message handlers | Finds handler methods by convention and generates the code that calls them. Can also act as an in-process mediator. | `IEventHandler<T>` and a small `EventConsumer` |
+| Transports | Sends and receives messages over brokers such as AWS SNS and SQS, RabbitMQ, Azure Service Bus and Kafka, behind one API. | Official AWS SDK for SNS and SQS |
+| Transactional outbox and inbox | Saves outgoing messages in the service's database in the same transaction as the business change, then sends them; records received messages. | `EventOutbox`, `OutboxRelay` and `processed_events` (plain SQL) |
+| Error handling policies | Retries, delayed retries, requeue and moving to a dead-letter queue, set per exception type. | SQS visibility backoff (4, 8, 16, 32 s) and SQS redrive to the DLQ |
+| Scheduled messages | Sends a message at a later time. | SQS delay (up to 15 min); EventBridge Scheduler for longer (section 9.2, G3) |
+| Message formats | Serializes messages, including a CloudEvents envelope. | `CloudEvent` class |
+
+So Wolverine would have covered most of this POC with configuration instead
+of code, which is why it was proposed first and tried before the final design
+(version 6.68).
+
+### 6.2 What was found
+
+Testing showed defects that break the guarantees this POC must prove. All five
+were found and reproduced in this POC, not taken from other sources.
+
+| # | Defect found | Impact |
+|---|---|---|
+| W1 | Its CloudEvents writer fails on events that were reloaded from the outbox (for example after a restart), so those events were dead-lettered instead of published. | **Events lost from the normal path** after any restart while events were waiting. |
+| W2 | A message it could not read was copied to the DLQ but never deleted from the queue, so it came back every 2 minutes forever. | Endless loop, a growing DLQ and wasted processing. |
+| W3 | Its dead-letter replay puts published events back as incoming messages instead of re-sending them. | Replay does not work for failed publishes. |
+| W4 | When the database transaction rolled back (a concurrency conflict), the outbox rows were left behind and published on the next restart: 22 duplicate events in one test. | **Events published for changes that never happened.** |
+| W5 | The SQS receipt handle is internal, so the visibility of a failed message cannot be changed. | No per-message exponential backoff (4, 8, 16, 32 s) is possible. |
+
+Smaller issues: version 6 needs an extra runtime-compilation package to start;
+it creates its own extra dead-letter queue unless that is turned off; and
+outbox rows saved with one serializer setting cannot be read after the setting
+changes.
+
+### 6.3 Recommendation
+
+Do not use Wolverine for the event bus. W1 and W4 alone break "no lost events"
+and "no events for rolled-back changes", and W5 rules out the agreed retry
+timing. The replacement is the official AWS SDK with plain SQL: about 1,350
+lines of shared code (comments included), covered by tests, with no
+third-party framework risk.
+
+The trade-off is that the team owns this code, and features Wolverine would
+have given for free (other brokers, in-process mediator, scheduled messages)
+are not included. None of them is needed for the event bus. If Wolverine is
+reconsidered later, a newer version should be re-tested against scenarios 3,
+5, 6, 7 and 11 first.
+
+---
+
+## 7. Alternatives considered
+
+### 7.1 Comparison
+
+| | **SNS + SQS standard** (chosen) | SNS + SQS FIFO | EventBridge + SQS | Kafka (Amazon MSK) | RabbitMQ (Amazon MQ) |
+|---|---|---|---|---|---|
+| Fan-out to many consumers | Yes | Yes (FIFO queues only) | Yes (rules) | Yes (consumer groups) | Yes (exchanges) |
+| Retries, backoff, DLQ, replay | Built in | Built in | Needs SQS per consumer as well | Build it yourself | Built in |
+| Ordering | No | Per group key (for example per booking) | No | Per partition | Per queue |
+| Replay of past events (history) | No (DLQ only) | Archive and replay<sup>[[8]](#appendix-c-sources)</sup> | **Archive and replay**<sup>[[9]](#appendix-c-sources)</sup> | **Yes** (retention) | No |
+| Delayed delivery | Up to 15 min<sup>[[10]](#appendix-c-sources)</sup> | Up to 15 min (queue level) | Up to 15 min via SQS; longer with Scheduler<sup>[[11]](#appendix-c-sources)</sup> | Build it yourself | Delayed-message plugin |
+| Throughput | Practically unlimited | 300–4,500 calls/s per queue in London<sup>[[12]](#appendix-c-sources)</sup> | High (account quotas) | Very high | Depends on broker size |
+| Servers to run | None | None | None | Brokers (or Serverless) | Brokers |
+| High availability | Built in, across zones | Built in | Built in | 3+ brokers | 3-node cluster |
+| Cost at 1M events/month (section 10) | **≈ $5** | ≈ $6 | ≈ $5 | ≈ $450–550 | ≈ $350 (HA cluster) |
+
+### 7.2 Notes on each option
+
+- **SNS + SQS standard (chosen).** Meets every requirement with nothing to
+  run. Messages are delivered at least once and in no guaranteed order; both
+  are handled in the design (idempotency, and section 9 for ordering).
+- **SNS + SQS FIFO.** Gives strict order per booking and removes duplicates
+  sent within five minutes of each other.<sup>[[13]](#appendix-c-sources)</sup> But a failing event **blocks every later event for the
+  same booking** until it reaches the DLQ, throughput is capped per queue, and
+  FIFO topics can only feed FIFO queues. Only worth it if a consumer truly
+  needs strict order and cannot compare versions (section 9).
+- **EventBridge.** A good fit if the platform later needs replay of past
+  events, routing across AWS accounts, SaaS integrations or a schema registry.
+  It does not replace SQS: each consumer still needs its own queue for retries
+  and its DLQ. Moving later would change only the relay and the provisioning,
+  not the consumers.
+- **Kafka (MSK).** The best option for ordered, high-volume streams and
+  replaying history. Too much for this volume: it costs hundreds of dollars a
+  month before any traffic, and retries and DLQs must be built by hand.
+- **RabbitMQ (Amazon MQ or self-hosted).** Lower latency and longer delays
+  with a plugin. But it is a broker to size, patch and
+  monitor, and high availability needs a 3-node cluster. For asynchronous
+  events, the latency difference does not matter. Compared with a single-node
+  broker, SQS also removes a single point of failure.
+
+---
+
+## 8. Issues found and fixed during the POC
+
+| # | Issue | Fix | Verified by |
+|---|---|---|---|
+| 8.1 | If a consumer's own database was down, every waiting message used up its retries and went to the DLQ after about a minute. | The consumer now pauses receiving until its database answers again, so waiting messages keep their retries. | Scenario 12; automated tests |
+| 8.2 | Queues kept messages for only 4 days (the SQS default<sup>[[12]](#appendix-c-sources)</sup>), so a consumer down for longer would lose events. | Queues now keep messages for 14 days, the SQS maximum, the same as the DLQs. | Queue settings checked live |
+| 8.3 | An event with an invalid `time`, or an empty `id` or `type`, was not rejected the same way as other malformed events. | Now rejected as malformed: retried, then sent to the DLQ. | Automated tests |
+| 8.4 | A publish timeout was logged as "task was canceled", which hides the cause. | Now logged as "SNS did not answer within 5 seconds". | Scenario 3 re-run |
+
+---
+
+## 9. Open issues, limitations and gaps
+
+### 9.1 Limitations of this POC
+
+| # | Limitation | Risk | Proposed action |
+|---|---|---|---|
+| L1 | **Ran on an emulator, not real AWS.** The emulator matched AWS in everything tested (signing, queue policies, redrive, move tasks), but it is not AWS. | Medium | One-day check on a real AWS sandbox account (section 10). |
+| L2 | **No load or performance test.** | Low at expected volumes | Short load test during the sandbox check. |
+| L3 | **At-least-once handling.** If a consumer crashes after handling but before recording it, the event is handled again. This is true of any broker. | Low | Handlers that must run exactly once write their result in the same transaction as the record. |
+| L4 | **Repeated request with different data.** The event ID depends only on the type and booking, so a second request with different amounts returns 202 and the first version is kept. | Low | Return 409 Conflict when the data differs. |
+| L5 | **The trigger endpoint has no authentication.** It exists only to drive the POC. | N/A in POC | In production, events are raised inside the owning service, and any HTTP endpoint needs authentication. |
+| L6 | **No tracing.** | Medium for operations | Add OpenTelemetry: one trace from the request to every consumer. |
+
+### 9.2 Requirements not yet covered
+
+These come from the target architecture and the event rules. None needs a
+different AWS service, but each needs a decision or a small addition.
+
+| # | Requirement | Gap | Suggested approach |
+|---|---|---|---|
+| G1 | **Order of events for one booking** (held, confirmed, changed, cancelled) | Standard queues do not keep order. | Add a version number per booking to each event; consumers ignore anything older than what they have seen. Use FIFO only for a consumer that cannot do this. |
+| G2 | **"Every service refreshes its cache" on reference-data changes** | A queue delivers each message to **one** instance of a service, not all of them. | Use short cache lifetimes, or a broadcast channel for cache clean-up. |
+| G3 | **Delayed checks** (for example a payment status check minutes later, with growing delays) | SQS delays are limited to 15 minutes.<sup>[[10]](#appendix-c-sources)</sup> | Up to 15 min: SQS delay. Longer: EventBridge Scheduler.<sup>[[11]](#appendix-c-sources)</sup> |
+| G4 | **Alert when an event fails** | No alarms yet. | CloudWatch alarms on DLQ depth, on the age of the oldest message, and on the relay's "still unpublished" error. Without the DLQ alarm, failed events expire unseen after 14 days: the **one remaining way to lose events**. |
+| G5 | **Recovery targets and a standby region** | SNS and SQS are regional. | Keep the outbox in the replicated database: after a failover, the standby relay publishes whatever was not sent. Agree how in-flight queue messages are treated. |
+| G6 | **Events carry only IDs and key facts** (never card data or tokens) | Followed by the POC event, but not enforced. | Add it to the event review checklist and to contract tests. |
+| G7 | **Event contracts and versions** | Contracts are C# records only. | Publish a JSON Schema per event type and add contract tests; breaking changes get a new version (`.v2`). |
+| G8 | **Encryption and least-privilege access** | Not configured in the POC. | Encrypt topics and queues; each service may only publish to its topics or read its own queue. |
+| G9 | **Scaling on queue length** | Not tested. | Scale consumers on queue depth and message age. |
+
+---
+
+## 10. Cost analysis
+
+### 10.1 Unit prices
+
+AWS list prices for **EU (London)**, from the AWS Price List API<sup>[[14]](#appendix-c-sources)</sup> on
+9 December 2026, in USD, excluding tax.
+
+| Service | Price |
+|---|---|
+| SQS standard | $0.40 per million requests<sup>[[15]](#appendix-c-sources)</sup> |
+| SQS FIFO | $0.50 per million requests<sup>[[15]](#appendix-c-sources)</sup> |
+| SNS standard: publish | $0.50 per million requests<sup>[[16]](#appendix-c-sources)</sup> |
+| SNS standard: delivery to SQS | No delivery charge<sup>[[17]](#appendix-c-sources)</sup> |
+| SNS FIFO | $0.36 per million publishes + $0.0204 per GB; $0.012 per million subscriber messages + $0.0012 per GB<sup>[[16]](#appendix-c-sources)</sup> |
+| EventBridge custom events | $1.00 per million events; delivery to targets in the same account is free<sup>[[18]](#appendix-c-sources)</sup> |
+| Amazon MQ for RabbitMQ | 3-node `mq.m7g.medium` cluster $0.4744 per hour; single `mq.m7g.medium` $0.1581 per hour; storage $0.116 per GB-month<sup>[[19]](#appendix-c-sources)</sup> |
+| Amazon MSK (US East example prices) | `kafka.m7g.large` $0.204 per broker-hour; Serverless $0.75 per cluster-hour plus partition and data charges<sup>[[20]](#appendix-c-sources)</sup> |
+| Free tier (every account) | First 1 million SQS requests<sup>[[21]](#appendix-c-sources)</sup> and 1 million SNS requests<sup>[[17]](#appendix-c-sources)</sup> each month |
+
+A request covers up to 64 KB, and up to 10 messages per batch.<sup>[[21]](#appendix-c-sources)</sup> Events here are
+well under 1 KB.
+
+### 10.2 Assumptions
+
+- Each event has **3 subscribers** on average.
+- Each delivered message costs **3 SQS requests**: send (from SNS), receive and
+  delete. This counts SNS's delivery as an SQS request, so it errs on the high
+  side.
+- **12 consumer instances** (for example 6 services × 2 for availability) each
+  long-poll every 20 seconds while idle:<sup>[[22]](#appendix-c-sources)</sup> about **1.56 million requests a month**
+  whatever the traffic.
+- Failed messages add one request per retry; at a low failure rate this is
+  negligible.
+- **Not included:** CloudWatch alarms and logs, KMS keys for encryption, data
+  transfer outside the region, and the MySQL database (needed by any option).
+
+**Replace the volumes below with real figures** once the event catalogue and
+traffic are known. The cost grows in a straight line with events.
+
+### 10.3 Monthly cost of SNS + SQS standard
+
+| Volume | SNS requests | SQS requests | SNS cost | SQS cost | **Total** | With free tier |
+|---|---|---|---|---|---|---|
+| 100,000 events | 0.1 M | 2.5 M | $0.05 | $0.98 | **$1.03** | $0.58 |
+| 1 million events | 1 M | 10.6 M | $0.50 | $4.22 | **$4.72** | $3.82 |
+| 10 million events | 10 M | 91.6 M | $5.00 | $36.62 | **$41.62** | $40.72 |
+
+### 10.4 Comparison with the alternatives (monthly)
+
+| Option | 100,000 events | 1 million events | 10 million events | Notes |
+|---|---|---|---|---|
+| **SNS + SQS standard** | **$1.03** | **$4.72** | **$41.62** | Pay per use only |
+| SNS + SQS FIFO | $1.27 | $5.70 | $49.98 | About 20% more |
+| EventBridge + SQS | $1.08 | $5.22 | $46.62 | Archive and replay are extra |
+| Amazon MQ RabbitMQ, 3-node `m7g.medium` | ≈ $350 | ≈ $350 | ≈ $350+ | Fixed cost; larger brokers at high volume |
+| Amazon MQ RabbitMQ, single `m7g.medium` | ≈ $117 | ≈ $117 | ≈ $117+ | **No high availability**: not for production |
+| Amazon MSK, 3 × `kafka.m7g.large` | ≈ $450 | ≈ $450 | ≈ $450+ | US East example price, plus storage |
+| Amazon MSK Serverless | ≈ $550 | ≈ $550 | ≈ $550+ | US East example price, plus partitions and data |
+
+**Conclusion.** At any realistic volume for this platform, SNS + SQS costs
+tens of dollars a month or less, while any option with brokers costs hundreds
+before the first event. Operating cost (patching, sizing, monitoring, on-call
+for a broker) is not in these figures and widens the gap further.
+
+---
+
+## 11. Recommendations
+
+1. **Adopt SNS + SQS standard queues** with the transactional outbox, one queue
+   and DLQ per consumer, and the idempotency table, as built in this POC.
+2. **Do not use Wolverine**; use the shared messaging library from this POC
+   (official AWS SDK, plain SQL).
+3. **Handle ordering with a per-booking version number** (G1), not FIFO, unless
+   a specific consumer needs strict order.
+4. **Set up alarms before go-live** (G4): DLQ depth above zero, oldest message
+   age, and the relay's "still unpublished" error.
+5. **Use EventBridge Scheduler for delays over 15 minutes** (G3).
+6. **Keep EventBridge as the upgrade path** if replay of past events or
+   cross-account routing becomes a requirement.
+
+### Decisions needed from reviewers
+
+| # | Decision | Recommendation |
+|---|---|---|
+| D1 | Event bus product | SNS + SQS standard |
+| D2 | Messaging library | Shared library from this POC; drop Wolverine |
+| D3 | How to keep order per booking | Version number in each event |
+| D4 | How to refresh caches on every instance | Short cache lifetimes or a broadcast channel |
+| D5 | Who owns the DLQ alarms and replay | Operations, with a runbook |
+
+---
+
+## 12. Next steps
+
+| # | Step | Size |
+|---|---|---|
+| 1 | **Run the POC against a real AWS sandbox account**, repeating scenarios 1–12 and a short load test. | 1–2 days |
+| 2 | Terraform module for a topic, and for a consumer's queue, DLQ, subscription, policy and alarms. | 2–3 days |
+| 3 | Add OpenTelemetry tracing across the outbox, SNS, SQS and consumers. | 1–2 days |
+| 4 | Add a per-booking version to events, and 409 for conflicting repeats. | 1 day |
+| 5 | JSON Schema and contract tests per event type. | 1–2 days |
+| 6 | DLQ replay runbook for operations. | 0.5 day |
+
+---
+
+## Appendix A. How to reproduce
+
+The [README](../README.md) lists the prerequisites and the commands to start
+the local stack, run the services, try the failure walkthrough and run the
+automated tests.
+
+## Appendix B. Glossary
+
+| Term | Meaning |
+|---|---|
+| SNS | Amazon Simple Notification Service: a publish/subscribe service that pushes each message to every subscriber. Stores nothing. |
+| SQS | Amazon Simple Queue Service: a queue that stores each message until a consumer deletes it. |
+| Fan-out | One message sent in, one copy delivered to each subscriber. |
+| DLQ | Dead-letter queue: holds messages that failed too many times, for inspection and replay. |
+| Outbox | A table where the event is saved in the same transaction as the business change; a relay publishes it afterwards. |
+| Idempotency | Handling the same event twice has the same effect as handling it once. |
+| At-least-once | Every message is delivered, but some may be delivered more than once. |
+| Visibility timeout | How long a received SQS message stays hidden from other consumers. |
+| Redrive | SQS moving a message to the DLQ after too many deliveries. |
+| CloudEvents | An open standard format for describing events. |
+
+## Appendix C. Sources
+
+Facts taken from the web are marked with numbered notes and listed below. All
+were accessed on 9 December 2026. Prices come from the AWS Price List API
+offer files for EU (London); the public pricing pages show the same rates.
+Everything else in this report (test results, timings, the Wolverine defects)
+comes from running this POC.
+
+1. AWS Prescriptive Guidance, "Transactional outbox pattern": <https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/transactional-outbox.html>
+2. IETF, RFC 9562, "Universally Unique IDentifiers (UUIDs)": <https://www.rfc-editor.org/rfc/rfc9562>
+3. AWS, "Amazon SQS visibility timeout": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-visibility-timeout.html>
+4. CNCF, "CloudEvents specification": <https://github.com/cloudevents/spec>
+5. AWS, "Amazon SNS raw message delivery": <https://docs.aws.amazon.com/sns/latest/dg/sns-large-payload-raw-message-delivery.html>
+6. AWS, "Amazon SNS message filtering": <https://docs.aws.amazon.com/sns/latest/dg/sns-message-filtering.html>
+7. Wolverine (JasperFx): <https://wolverinefx.net/>
+8. AWS, "Amazon SNS FIFO topics": <https://docs.aws.amazon.com/sns/latest/dg/sns-fifo-topics.html>
+9. AWS, "Archiving and replaying events in Amazon EventBridge": <https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-archive.html>
+10. AWS, "Amazon SQS delay queues": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-delay-queues.html>
+11. AWS, "What is Amazon EventBridge Scheduler?": <https://docs.aws.amazon.com/scheduler/latest/UserGuide/what-is-scheduler.html>
+12. AWS, "Amazon SQS message quotas" (FIFO throughput by region, retention): <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html>
+13. AWS, "Exactly-once processing in Amazon SQS": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/FIFO-queues-exactly-once-processing.html>
+14. AWS, "Using the AWS Price List bulk API": <https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/using-the-aws-price-list-bulk-api.html>
+15. AWS Price List API, Amazon SQS, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSQueueService/current/eu-west-2/index.json>
+16. AWS Price List API, Amazon SNS, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonSNS/current/eu-west-2/index.json>
+17. AWS, "Amazon SNS pricing" (free tier, no charge for deliveries to SQS): <https://aws.amazon.com/sns/pricing/>
+18. AWS Price List API, Amazon EventBridge, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSEvents/current/eu-west-2/index.json>
+19. AWS Price List API, Amazon MQ, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonMQ/current/eu-west-2/index.json>
+20. AWS, "Amazon MSK pricing" (US East example prices): <https://aws.amazon.com/msk/pricing/>
+21. AWS, "Amazon SQS pricing" (free tier, 64 KB request size, batches): <https://aws.amazon.com/sqs/pricing/>
+22. AWS, "Amazon SQS short and long polling": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-short-and-long-polling.html>

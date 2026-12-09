@@ -8,6 +8,9 @@ Everything runs on your machine: MySQL and an AWS emulator run in Docker, and
 the .NET services run with `dotnet run` or from your IDE. No AWS account is
 needed.
 
+The results, the alternatives compared and the cost estimate are in the
+[POC report](docs/poc-report.md).
+
 ## Prerequisites
 
 | Tool | Version | Used for |
