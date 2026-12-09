@@ -5,7 +5,7 @@ using Amazon.SQS;
 using Amazon.SQS.Model;
 using Microsoft.Extensions.Logging;
 
-namespace Messaging;
+namespace Messaging.Aws;
 
 /// <summary>
 /// A consumer's subscription: its own queue on a topic, receiving only the

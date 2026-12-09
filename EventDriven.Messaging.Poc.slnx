@@ -1,7 +1,12 @@
 <Solution>
-    <Project Path="Booking.Api/Booking.Api.csproj" />
-    <Project Path="Contracts/Contracts.csproj" />
-    <Project Path="Messaging/Messaging.csproj" />
-    <Project Path="Notifications.Worker/Notifications.Worker.csproj" />
-    <Project Path="Reporting.Worker/Reporting.Worker.csproj" />
+    <Folder Name="/Solution Items/">
+        <File Path="Directory.Build.props" />
+        <File Path="Directory.Packages.props" />
+        <File Path="docker-compose.yml" />
+    </Folder>
+    <Project Path="src/Booking.Api/Booking.Api.csproj" />
+    <Project Path="src/Contracts/Contracts.csproj" />
+    <Project Path="src/Messaging/Messaging.csproj" />
+    <Project Path="src/Notifications.Worker/Notifications.Worker.csproj" />
+    <Project Path="src/Reporting.Worker/Reporting.Worker.csproj" />
 </Solution>

@@ -25,9 +25,9 @@ Before committing, search the diff for anything that looks internal.
 docker compose up -d                      # MySQL + AWS Emulator, project "event-driven-messaging-poc"
 docker compose down                       # stop; add -v to also wipe MySQL data
 dotnet build EventDriven.Messaging.Poc.slnx
-dotnet run --project Booking.Api          # http://localhost:5000
-dotnet run --project Notifications.Worker
-dotnet run --project Reporting.Worker
+dotnet run --project src/Booking.Api      # http://localhost:5000
+dotnet run --project src/Notifications.Worker
+dotnet run --project src/Reporting.Worker
 ```
 
 Each app reads `appsettings.Development.json` (MySQL, emulator settings), so run
@@ -60,10 +60,15 @@ There is no test project yet.
 
 ## Architecture
 
+Projects are in `src/` (tests will go in `tests/`). `Directory.Build.props`
+sets the target framework, nullable and implicit usings for all of them;
+`Directory.Packages.props` holds every package version (central package
+management), so a `PackageReference` has no `Version`.
+
 | Project | Role |
 |---|---|
 | `Contracts` | Event records shared by every service; `[EventType]` sets each one's wire name. No dependencies. |
-| `Messaging` | Shared library: CloudEvents, outbox and relay, SQS consumer, idempotency, AWS clients and emulator handling, local provisioning, SQL scripts (`Messaging/Sql`). |
+| `Messaging` | Shared library, one folder (and namespace) per feature: `Outbox/` (outbox and relay), `Consumers/` (SQS consumer, idempotency), `CloudEvents/`, `Aws/` (clients, emulator handling, local provisioning), `Sql/` (table scripts). `MessagingSetup` (registration) and `Topology` (names and settings) are the entry points at the root. |
 | `Booking.Api` | `POST /v1/bookings/{pnr}/confirmation` raises `BookingConfirmed` through the outbox. Stores no booking data. |
 | `Notifications.Worker` | Consumer standing in for the itinerary sender. Logs only. |
 | `Reporting.Worker` | Consumer standing in for reporting. Logs only; has the failure demo switch. |
@@ -105,7 +110,7 @@ first and dropped; see "Findings" below.
   Parameters`, `RespectNullableAnnotations`); unknown fields are ignored, so new
   optional fields are backward compatible.
 
-### Wire format and topology (`Messaging/Topology.cs`)
+### Wire format and topology (`src/Messaging/Topology.cs`)
 
 - CloudEvents 1.0 JSON (`id`, `type` such as `booking.confirmed.v1`, `source`,
   `time`, `data` in camelCase), SNS raw delivery.
@@ -124,7 +129,7 @@ first and dropped; see "Findings" below.
 ### Failure demo
 
 Set `FailureDemo:FailPnrPrefix` to `FAIL` in
-`Reporting.Worker/appsettings.Development.json` (reloads live), confirm PNR
+`src/Reporting.Worker/appsettings.Development.json` (reloads live), confirm PNR
 `FAIL01` (see `Booking.Api.http`), watch the retries and the DLQ, clear the
 setting, then start a move task to replay.
 
@@ -164,7 +169,10 @@ NextToken"), so locally topic ARNs come from `CreateTopic`.
 
 ## Conventions
 
-- .NET 10 (`net10.0`), nullable and implicit usings on, `Program` class with
-  `Main` (not top-level statements).
+- .NET 10 (`net10.0`), nullable and implicit usings on (set once in
+  `Directory.Build.props`), `Program` class with `Main` (not top-level
+  statements).
+- Folders match namespaces (`Messaging.Outbox`, `Messaging.Aws`, ...).
+- Add a package version to `Directory.Packages.props`, not to a `.csproj`.
 - 4-space indentation, UTF-8, final newline (`.editorconfig`).
 - Solution file is `.slnx`.

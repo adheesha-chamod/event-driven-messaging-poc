@@ -1,4 +1,4 @@
-namespace Messaging;
+namespace Messaging.Aws;
 
 /// <summary>
 /// AWS settings, bound from the "Aws" configuration section. On real AWS only

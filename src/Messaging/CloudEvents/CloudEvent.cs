@@ -5,7 +5,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using Contracts;
 
-namespace Messaging;
+namespace Messaging.CloudEvents;
 
 /// <summary>
 /// An event on the wire: a CloudEvents 1.0 JSON document (structured mode) with

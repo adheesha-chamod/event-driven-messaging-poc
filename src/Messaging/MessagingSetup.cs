@@ -1,6 +1,8 @@
 using System.Reflection;
 using Amazon.SimpleNotificationService;
 using Amazon.SQS;
+using Messaging.Aws;
+using Messaging.CloudEvents;
 using Messaging.Consumers;
 using Messaging.Outbox;
 using Microsoft.Extensions.Configuration;

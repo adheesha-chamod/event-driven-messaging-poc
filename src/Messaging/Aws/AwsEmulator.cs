@@ -3,7 +3,7 @@ using System.Security.Cryptography.X509Certificates;
 using Amazon.Runtime;
 using Amazon.Runtime.CredentialManagement;
 
-namespace Messaging;
+namespace Messaging.Aws;
 
 /// <summary>
 /// Reads what the AWS Emulator writes for each run: SigV4 keys and the CA

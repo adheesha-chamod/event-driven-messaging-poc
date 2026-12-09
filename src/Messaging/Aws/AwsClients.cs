@@ -3,7 +3,7 @@ using Amazon.Runtime;
 using Amazon.SimpleNotificationService;
 using Amazon.SQS;
 
-namespace Messaging;
+namespace Messaging.Aws;
 
 /// <summary>
 /// Builds SNS and SQS clients for real AWS, or for the local AWS Emulator when

@@ -1,0 +1,18 @@
+<Project>
+
+  <!-- Central package management: every package version is set here, once. -->
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageVersion Include="AWSSDK.SQS" Version="4.1.0.4" />
+    <PackageVersion Include="AWSSDK.SimpleNotificationService" Version="4.1.0.4" />
+    <PackageVersion Include="Microsoft.AspNetCore.OpenApi" Version="10.0.15" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting" Version="10.0.15" />
+    <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="10.0.15" />
+    <PackageVersion Include="Microsoft.Extensions.Options.ConfigurationExtensions" Version="10.0.15" />
+    <PackageVersion Include="MySqlConnector" Version="2.6.2" />
+  </ItemGroup>
+
+</Project>
