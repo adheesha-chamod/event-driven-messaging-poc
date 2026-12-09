@@ -89,8 +89,21 @@ public sealed record CloudEvent(string Id, string Type, string Source, DateTimeO
             GetString(root, "id"),
             GetString(root, "type"),
             GetString(root, "source"),
-            root.TryGetProperty("time", out var time) ? time.GetDateTimeOffset() : default,
+            GetTime(root),
             data.Clone());
+    }
+
+    // "time" is optional in CloudEvents; when present it must be an RFC 3339 timestamp.
+    private static DateTimeOffset GetTime(JsonElement root)
+    {
+        if (!root.TryGetProperty("time", out var time))
+        {
+            return default;
+        }
+
+        return time.ValueKind == JsonValueKind.String && time.TryGetDateTimeOffset(out var value)
+            ? value
+            : throw new JsonException("The CloudEvent \"time\" is not a valid timestamp.");
     }
 
     public TEvent ReadData<TEvent>() =>
@@ -98,7 +111,8 @@ public sealed record CloudEvent(string Id, string Type, string Source, DateTimeO
 
     private static string GetString(JsonElement root, string name) =>
         root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
-            ? value.GetString()!
+                                                 && value.GetString() is { Length: > 0 } text
+            ? text
             : throw new JsonException($"The CloudEvent has no \"{name}\".");
 
     // RFC 9562 version 5 (SHA-1, name-based) UUID in a namespace of our own.
