@@ -1,6 +1,7 @@
 <Solution>
     <Project Path="Booking.Api/Booking.Api.csproj" />
     <Project Path="Contracts/Contracts.csproj" />
+    <Project Path="Messaging/Messaging.csproj" />
     <Project Path="Notifications.Worker/Notifications.Worker.csproj" />
     <Project Path="Reporting.Worker/Reporting.Worker.csproj" />
 </Solution>

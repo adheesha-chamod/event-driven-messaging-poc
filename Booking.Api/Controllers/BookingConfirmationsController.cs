@@ -1,0 +1,57 @@
+using System.ComponentModel.DataAnnotations;
+using Contracts;
+using Messaging.Outbox;
+using Microsoft.AspNetCore.Mvc;
+using MySqlConnector;
+
+namespace Booking.Api.Controllers;
+
+[ApiController]
+[Route("v1/bookings/{pnr}/confirmation")]
+public sealed class BookingConfirmationsController(EventOutbox outbox, TimeProvider clock, ILogger<BookingConfirmationsController> logger)
+    : ControllerBase
+{
+    public sealed record ConfirmBookingRequest(
+        Guid BookingId,
+        [Range(0.001, 1_000_000)] decimal TotalAmount,
+        [Required, StringLength(3, MinimumLength = 3)] string Currency,
+        [Range(1, 9)] int PassengerCount);
+
+    public sealed record ConfirmBookingResponse(string EventId, string EventType, bool IsNew);
+
+    /// <summary>
+    /// Raises BookingConfirmed. The event is saved to the outbox and published to
+    /// SNS in the background, so this returns 202 even while SNS is unreachable.
+    /// Calling again for the same PNR raises nothing new (same event ID).
+    /// </summary>
+    [HttpPost]
+    [ProducesResponseType<ConfirmBookingResponse>(StatusCodes.Status202Accepted)]
+    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    public async Task<IActionResult> Confirm(
+        [RegularExpression("^[A-Z0-9]{6}$")] string pnr,
+        ConfirmBookingRequest request,
+        CancellationToken ct)
+    {
+        var bookingConfirmed = new BookingConfirmed(
+            request.BookingId,
+            pnr,
+            request.TotalAmount,
+            request.Currency.ToUpperInvariant(),
+            request.PassengerCount,
+            clock.GetUtcNow());
+
+        try
+        {
+            var (cloudEvent, isNew) = await outbox.RaiseAsync(bookingConfirmed, key: pnr, ct);
+            return Accepted(new ConfirmBookingResponse(cloudEvent.Id, cloudEvent.Type, isNew));
+        }
+        catch (MySqlException e)
+        {
+            // Only the outbox database being down fails the call: nothing was
+            // saved, so the caller must retry.
+            logger.LogError(e, "Could not save BookingConfirmed for {Pnr}", pnr);
+            return Problem("The event could not be saved; retry the request.",
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+    }
+}

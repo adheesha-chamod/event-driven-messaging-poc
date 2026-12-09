@@ -1,3 +1,48 @@
 @Booking.Api_HostAddress = http://localhost:5000
+@pnr = ABC123
 
-###
+### Confirm a booking: raises BookingConfirmed (202, published in the background)
+POST {{Booking.Api_HostAddress}}/v1/bookings/{{pnr}}/confirmation
+Content-Type: application/json
+
+{
+  "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "totalAmount": 125.500,
+  "currency": "USD",
+  "passengerCount": 2
+}
+
+### Same PNR again: same event ID, "isNew": false, nothing new published
+POST {{Booking.Api_HostAddress}}/v1/bookings/{{pnr}}/confirmation
+Content-Type: application/json
+
+{
+  "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "totalAmount": 125.500,
+  "currency": "USD",
+  "passengerCount": 2
+}
+
+### Failure demo: with "FailureDemo:FailPnrPrefix": "FAIL" in
+### Reporting.Worker/appsettings.Development.json, Reporting retries after
+### 4, 8, 16 and 32 seconds, then the message goes to reporting-booking-events-dlq.
+POST {{Booking.Api_HostAddress}}/v1/bookings/FAIL01/confirmation
+Content-Type: application/json
+
+{
+  "bookingId": "5c3a9e71-2d48-4b6f-8e0a-7f1b2c3d4e5f",
+  "totalAmount": 80.000,
+  "currency": "USD",
+  "passengerCount": 1
+}
+
+### Invalid request: 400
+POST {{Booking.Api_HostAddress}}/v1/bookings/bad!/confirmation
+Content-Type: application/json
+
+{
+  "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "totalAmount": 0,
+  "currency": "X",
+  "passengerCount": 0
+}

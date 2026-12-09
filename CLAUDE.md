@@ -5,9 +5,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Purpose
 
 A proof of concept for event-driven communication between .NET services on AWS,
-in an airline booking domain: the booking service saves a booking and its event
-in one database transaction (outbox), a relay publishes the event to an SNS
-topic, and each consumer reads its own SQS queue with a dead-letter queue.
+in an airline booking domain: the booking API saves each event to an outbox
+table, a relay publishes it to an SNS topic, and each consumer reads its own SQS
+queue with retries and a dead-letter queue.
 Everything runs locally: MySQL and the AWS Emulator in Docker, the .NET apps from
 the IDE or `dotnet run`. No AWS account is used. The design should carry over to
 real AWS with configuration changes only.
@@ -29,6 +29,10 @@ dotnet run --project Booking.Api          # http://localhost:5000
 dotnet run --project Notifications.Worker
 dotnet run --project Reporting.Worker
 ```
+
+Each app reads `appsettings.Development.json` (MySQL, emulator settings), so run
+it with its launch profile, as above, not `--no-launch-profile`. Restart the
+apps after restarting the emulator: its keys and CA change on every start.
 
 There is no test project yet.
 
@@ -58,32 +62,89 @@ There is no test project yet.
 
 | Project | Role |
 |---|---|
-| `Contracts` | Event types shared by every service. The only project the others reference. |
-| `Booking.Api` | ASP.NET Core API. Confirms bookings and publishes events through the outbox. |
-| `Notifications.Worker` | Consumer that stands in for the customer-message sender (itinerary). Logs only. |
-| `Reporting.Worker` | Consumer that records each confirmed booking as a sales row. |
+| `Contracts` | Event records shared by every service; `[EventType]` sets each one's wire name. No dependencies. |
+| `Messaging` | Shared library: CloudEvents, outbox and relay, SQS consumer, idempotency, AWS clients and emulator handling, local provisioning, SQL scripts (`Messaging/Sql`). |
+| `Booking.Api` | `POST /v1/bookings/{pnr}/confirmation` raises `BookingConfirmed` through the outbox. Stores no booking data. |
+| `Notifications.Worker` | Consumer standing in for the itinerary sender. Logs only. |
+| `Reporting.Worker` | Consumer standing in for reporting. Logs only; has the failure demo switch. |
 
-The projects are still empty templates. The planned design:
+Dependencies are production-safe on purpose: the official AWS SDK (SNS, SQS),
+`MySqlConnector` with plain SQL, and Microsoft.Extensions. Wolverine was tried
+first and dropped; see "Findings" below.
 
-- **Broker:** SNS topic fanning out to one SQS queue per consumer, each with a
-  DLQ. A slow or stopped consumer must not affect the others or the API.
-- **Outbox:** the API returns success once the booking and outbox row are saved;
-  publishing happens afterwards, so the API keeps working while the bus is down.
-  Evaluating Wolverine (`WolverineFx` with its MySQL, EF Core, Amazon SNS and SQS
-  packages) is one of the POC's goals; a hand-written outbox table plus a
-  `BackgroundService` relay is the fallback.
-- **Event envelope:** unique ID, type, version and timestamp; carries IDs and key
-  facts only (PNR, amounts, status), never card data. Consumers skip IDs they
-  have already processed. New fields are additive so older consumers keep working.
-- **Failures:** retry with backoff, then DLQ, with a way to replay into the main
-  queue.
-- **Tracing:** OpenTelemetry, one trace from the API call to each consumer.
+### Producer: outbox (no data loss once the API returns 202)
 
-Scenarios the POC must demonstrate: a confirmed booking reaching both consumers;
-one consumer down while the other keeps working; bus down with outbox rows
-waiting; duplicate delivery handled once; poison message to DLQ and replay; a v2
-event read by a v1 consumer; one trace end to end; a delayed payment status check
-(SQS delivery delay) that retries with growing delays and ends in the DLQ.
+- `EventOutbox.RaiseAsync` inserts the CloudEvent into `outbox_events` and
+  returns; the API answers 202 even while SNS is down. Only a MySQL failure
+  returns 503 (nothing saved, the caller retries). A real service passes its own
+  `MySqlTransaction` so the event commits with its business change.
+- The event ID is a UUIDv5 of type + business key (the PNR), so a repeated call
+  saves nothing new (`INSERT IGNORE`) and a republished event keeps its ID.
+- `OutboxRelay` publishes pending rows (`FOR UPDATE SKIP LOCKED`, safe with
+  several instances), retrying each with backoff 1, 2, 4 ... capped at 60 s,
+  forever; an event unpublished after 5 minutes is logged as an error (alert
+  hook). Sent rows are deleted after 7 days.
+
+### Consumers: retry, dead-letter queue, idempotency
+
+- `EventConsumer` long-polls its queue and deletes a message only after the
+  handler succeeds. On failure it sets the message's visibility to 4, 8, 16,
+  32 s; on the 5th delivery SQS redrive (`maxReceiveCount` 5) moves the original
+  message to `<queue>-dlq` (about 60 s in total). Malformed messages (bad JSON,
+  missing required field, wrong type) take the same path. Each attempt has a
+  10 s timeout. Replay: `aws sqs start-message-move-task --source-arn <dlq arn>`.
+- `processed_events` (consumer's own database) holds handled event IDs with a
+  short lease while handling, so duplicates and parallel deliveries are handled
+  once. A crash between handling and marking means one more handling
+  (at-least-once). IDs are kept 15 days, longer than SQS keeps any message.
+- Event data must contain every required field (`RespectRequiredConstructor
+  Parameters`, `RespectNullableAnnotations`); unknown fields are ignored, so new
+  optional fields are backward compatible.
+
+### Wire format and topology (`Messaging/Topology.cs`)
+
+- CloudEvents 1.0 JSON (`id`, `type` such as `booking.confirmed.v1`, `source`,
+  `time`, `data` in camelCase), SNS raw delivery.
+- Topic `booking-events`; queues `notifications-booking-events` and
+  `reporting-booking-events`, each with `-dlq` (14-day retention). Each
+  subscription filters on the body's `type` and has an SNS redrive policy to the
+  same DLQ for events SNS cannot deliver.
+- Each consumer owns its queue, DLQ and subscription. In Development with
+  `Aws:AutoProvision`, `LocalAwsProvisioner` creates them at startup (and each
+  app runs its SQL scripts); on real AWS Terraform and the migration step do.
+  Leave `Aws:ServiceUrl`/`EmulatorDirectory` unset there to use the default
+  credential chain.
+
+### Failure demo
+
+Set `FailureDemo:FailPnrPrefix` to `FAIL` in
+`Reporting.Worker/appsettings.Development.json` (reloads live), confirm PNR
+`FAIL01` (see `Booking.Api.http`), watch the retries and the DLQ, clear the
+setting, then start a move task to replay.
+
+### Findings (verified live, 10 scenarios)
+
+All pass: fan-out; one consumer down; broker paused (202 in ~0.4 s, delivered
+5 s after recovery); retry backoff to the DLQ in ~61 s and replay; duplicate
+delivery and republish dropped; malformed messages to the DLQ; SNS filter drops
+other types; 12 parallel calls per PNR give one event; MySQL down gives 503;
+emulator restart with events waiting in the outbox.
+
+Why not Wolverine 6.68 (tried first): its CloudEvents writer dead-lettered
+events reloaded from the outbox; unreadable messages were copied to the DLQ but
+never deleted (endless loop); its dead-letter replay does not re-send published
+events; rolled-back requests left outbox rows that were published on restart;
+and the SQS receipt handle is internal, so per-attempt backoff is not possible.
+
+AWS Emulator gaps: SNS `ListTopics` paging fails ("Invalid parameter:
+NextToken"), so locally topic ARNs come from `CreateTopic`.
+
+### Still to build
+
+- OpenTelemetry: one trace from the API call to each consumer.
+- xUnit tests (CloudEvent parsing, IDs, backoff; Testcontainers for the SQL).
+- For production: alarms on DLQ depth and on the relay's "still unpublished"
+  error.
 
 ## Conventions
 
