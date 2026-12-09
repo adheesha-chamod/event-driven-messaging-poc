@@ -31,3 +31,6 @@ riderModule.iml
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local AWS Emulator credentials and CA (regenerated on each start)
+.aws-emulator/

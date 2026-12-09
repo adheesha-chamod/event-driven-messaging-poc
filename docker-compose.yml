@@ -1,0 +1,40 @@
+# Local infrastructure for the POC. Every container, volume and network is
+# grouped under the "event-driven-messaging-poc" Compose project.
+#   Start:            docker compose up -d
+#   Stop:             docker compose down
+#   Stop and wipe:    docker compose down -v
+name: event-driven-messaging-poc
+
+services:
+  mysql:
+    image: mysql:8.4
+    pull_policy: missing
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+    ports:
+      - "127.0.0.1:3310:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  aws-emulator:
+    build: ./docker/aws-emulator
+    image: event-driven-messaging-poc/aws-emulator:latest
+    # State is in memory only: restarting the container starts from empty.
+    command: ["--port", "9297", "--telemetry", "off"]
+    ports:
+      - "127.0.0.1:9297:9297"
+    mem_limit: 2g
+    memswap_limit: 2g
+    volumes:
+      # The emulator writes this run's credentials, config and CA certificate
+      # here; the apps read them from .aws-emulator/9297/.
+      - ./.aws-emulator:/home/emulator/.aws/emulator
+
+volumes:
+  mysql-data:
