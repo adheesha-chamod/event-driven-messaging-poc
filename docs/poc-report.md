@@ -270,6 +270,25 @@ It was fixed before the defects above were confirmed. The causes are:
 The database played no part in W1, W2, W3 or W5. MySQL could only be involved
 in W4, through the EF Core provider.
 
+**Were the wrong versions used?** No. The POC used the latest stable releases
+at the time: Wolverine 6.68.0, .NET 10 and EF Core 10. The constraint is in
+the MySQL providers for EF Core. Microsoft does not ship one, and only two
+exist:
+
+| EF Core provider for MySQL | Latest stable | EF Core versions | MySQL driver |
+|---|---|---|---|
+| Pomelo (`Pomelo.EntityFrameworkCore.MySql`) | 9.0.0 | 9 only | MySqlConnector, the same as Wolverine |
+| Oracle (`MySql.EntityFrameworkCore`), used by this POC | 10.0.12 | 8, 9 and 10 | MySql.Data, different from Wolverine |
+
+With .NET 10 and EF Core 10, Oracle's provider was the only choice. W1, W2,
+W3 and W5 do not depend on any version or provider choice.
+
+**What the POC missed.** When choosing Oracle's provider, the POC did not
+check that it uses a different driver from Wolverine's MySQL support. Checking
+this before testing would have flagged the W4 risk early. Any future
+evaluation should check that the EF Core provider and the messaging library
+use the same database driver.
+
 **Why a widely used library failed here.** Every part of this design is
 standard practice: the transactional outbox, SNS fan-out to one SQS queue per
 consumer with DLQs, CloudEvents (an open standard), idempotent consumers and
