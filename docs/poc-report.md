@@ -253,7 +253,103 @@ it creates its own extra dead-letter queue unless that is turned off; and
 outbox rows saved with one serializer setting cannot be read after the setting
 changes.
 
-### 6.3 Recommendation
+### 6.3 Why it failed
+
+**Not the database, and not mainly our code.** The live tests found one bug in
+our own code (parallel confirmations of one booking each published an event).
+It was fixed before the defects above were confirmed. The causes are:
+
+| Defect | Cause | How sure |
+|---|---|---|
+| W1 | **A bug in Wolverine.** Its CloudEvents writer needs the original message object in memory. An event reloaded from the outbox has only the stored JSON, so the writer fails. | Confirmed in the Wolverine 6.68 source code |
+| W2 | **Wolverine's design.** It copies an unreadable message to its own dead-letter store but does not delete it from the SQS queue. | Reproduced |
+| W3 | **Wolverine's design.** Its replay sends the event to local handling, not back to the broker. | Reproduced |
+| W4 | **Not confirmed; likely a driver mismatch.** Wolverine's MySQL outbox uses the MySqlConnector driver, while the EF Core provider used here (Oracle's) uses a different driver, MySql.Data. The outbox row may then not join the business transaction (section 6.4). | Reproduced (22 extra events); cause not proven |
+| W5 | **Wolverine's design.** The SQS receipt handle is internal, so a message's visibility cannot be changed. | Confirmed |
+
+The database played no part in W1, W2, W3 or W5. MySQL could only be involved
+in W4, through the EF Core provider.
+
+**Why a widely used library failed here.** Every part of this design is
+standard practice: the transactional outbox, SNS fan-out to one SQS queue per
+consumer with DLQs, CloudEvents (an open standard), idempotent consumers and
+MySQL 8. What is less common is this combination *among Wolverine's users*,
+and the failure cases this POC tested on purpose:
+
+- **A less common combination for Wolverine.** As far as we know, Wolverine is
+  used most with PostgreSQL or SQL Server and its own message format. This POC
+  used SNS and SQS with CloudEvents, MySQL through Oracle's EF Core provider
+  (the more popular MySQL provider, Pomelo, had no EF Core 10 release), and the
+  new .NET 10 and EF Core 10. Fewer users run this mix, so its bugs are found
+  later.
+- **Failure tests, not exotic ones.** Restarts with events waiting in the
+  outbox, rollbacks under contention and malformed messages all happen in
+  production, and a delivery guarantee must hold in exactly those cases. They
+  are rare in day-to-day traffic, so bugs there can go unnoticed.
+- **Stricter rules than its defaults.** Per-message backoff (4, 8, 16, 32 s,
+  a documented SQS technique) and using the SQS DLQ for every failure are
+  requirements of this design. W2, W3 and W5 are mismatches with Wolverine's design, not bugs.
+- **Not reported or retested.** The defects were not reported to the Wolverine
+  project, and version 7 (a release candidate at the time) was not tested.
+
+### 6.4 If Wolverine is used: compatible setup
+
+Checked on 9 December 2026 against NuGet, the Wolverine documentation and its
+issue tracker.
+
+**Versions**
+
+| Component | Version to use | Notes |
+|---|---|---|
+| .NET | 10 (LTS) | Supported until November 2028. .NET 9 support ended on 10 November 2026.<sup>[[8]](#appendix-c-sources)</sup> |
+| `WolverineFx` | 6.68.1 (latest stable) | Targets .NET 9 and 10. Version 7.0 is still a release candidate (7.0.0-rc.9) and targets .NET 10 and 11.<sup>[[9]](#appendix-c-sources)</sup> |
+| `WolverineFx.AmazonSqs`, `WolverineFx.AmazonSns` | 6.68.1 | Same version as `WolverineFx`. |
+| `WolverineFx.MySql` | 6.68.1 | Needs MySQL 8.0+ (or MariaDB 10.5+). Uses the **MySqlConnector** driver.<sup>[[10]](#appendix-c-sources)</sup> |
+| `WolverineFx.EntityFrameworkCore` | 6.68.1 | On .NET 10 it needs EF Core 10.<sup>[[9]](#appendix-c-sources)</sup> |
+| `WolverineFx.RuntimeCompilation` | 6.68.1 | Required since version 6 for Wolverine to start. |
+
+**The MySQL driver problem.** For the outbox to be safe, the business change
+and the outbox row must use the same connection and transaction, so EF Core
+and Wolverine must use the same MySQL driver:
+
+- Wolverine's MySQL support uses **MySqlConnector**, and its documentation
+  examples use the **Pomelo** EF Core provider, which uses the same
+  driver.<sup>[[10]](#appendix-c-sources)</sup> But Pomelo's latest stable
+  release is 9.0.0, which works only with **EF Core 9**.<sup>[[11]](#appendix-c-sources)</sup>
+- Oracle's provider (`MySql.EntityFrameworkCore` 10.0.x) supports **EF Core
+  10**, but uses a different driver, **MySql.Data**.<sup>[[12]](#appendix-c-sources)</sup>
+  This POC used it, which is the likely cause of W4.
+
+So on .NET 10 there is today **no combination of EF Core, MySQL and Wolverine
+that shares one driver**. The options are:
+
+| Option | Works? | Trade-off |
+|---|---|---|
+| Wait for a Pomelo release for EF Core 10 | Not yet | No release date. |
+| Wolverine's MySQL outbox **without EF Core**: write business data with MySqlConnector (for example with Dapper) in the same transaction | Yes, in principle; not tested here | Drops EF Core for services that raise events. |
+| PostgreSQL instead of MySQL (Wolverine's most used path) | Yes, in principle; not tested here | Changes the database choice. |
+| .NET 9 with EF Core 9 and Pomelo 9 | No | .NET 9 is out of support. |
+
+**What else is needed, whatever the versions** (to avoid W1 to W5):
+
+- **Message format (W1):** use Wolverine's own message format, or a custom
+  CloudEvents writer that builds the message from the stored JSON, as this POC
+  did. Wolverine's own format can only be read by Wolverine applications.
+- **Dead letters (W2):** turn off Wolverine's own SQS dead-letter handling
+  (`DisableAllNativeDeadLetterQueues()`) and give each queue an SQS redrive
+  policy, so SQS moves failed messages itself.<sup>[[13]](#appendix-c-sources)</sup>
+- **Replay (W3):** replay with SQS's own message move task, not Wolverine's
+  replay.
+- **Backoff (W5):** use Wolverine's retry policies instead of the per-message
+  4, 8, 16, 32 s timing, and agree that change.
+- **Re-test before adopting:** run scenarios 3, 5, 6, 7, 9, 11 and 12 on the
+  chosen versions, and report W1 and W4 to the Wolverine project.
+
+**No release is known to fix W1 to W5.** A search of the Wolverine issue
+tracker found no issue matching them.<sup>[[14]](#appendix-c-sources)</sup>
+They may be fixed under other titles, so only a re-test can confirm it.
+
+### 6.5 Recommendation
 
 Do not use Wolverine for the event bus. W1 and W4 alone break "no lost events"
 and "no events for rolled-back changes", and W5 rules out the agreed retry
@@ -264,8 +360,8 @@ third-party framework risk.
 The trade-off is that the team owns this code, and features Wolverine would
 have given for free (other brokers, in-process mediator, scheduled messages)
 are not included. None of them is needed for the event bus. If Wolverine is
-reconsidered later, a newer version should be re-tested against scenarios 3,
-5, 6, 7 and 11 first.
+reconsidered later: report W1 and W4 with reproductions, find the cause of W4,
+and re-test a newer version against scenarios 3, 5, 6, 7 and 11 first.
 
 ---
 
@@ -278,9 +374,9 @@ reconsidered later, a newer version should be re-tested against scenarios 3,
 | Fan-out to many consumers | Yes | Yes (FIFO queues only) | Yes (rules) | Yes (consumer groups) | Yes (exchanges) |
 | Retries, backoff, DLQ, replay | Built in | Built in | Needs SQS per consumer as well | Build it yourself | Built in |
 | Ordering | No | Per group key (for example per booking) | No | Per partition | Per queue |
-| Replay of past events (history) | No (DLQ only) | Archive and replay<sup>[[8]](#appendix-c-sources)</sup> | **Archive and replay**<sup>[[9]](#appendix-c-sources)</sup> | **Yes** (retention) | No |
-| Delayed delivery | Up to 15 min<sup>[[10]](#appendix-c-sources)</sup> | Up to 15 min (queue level) | Up to 15 min via SQS; longer with Scheduler<sup>[[11]](#appendix-c-sources)</sup> | Build it yourself | Delayed-message plugin |
-| Throughput | Practically unlimited | 300–4,500 calls/s per queue in London<sup>[[12]](#appendix-c-sources)</sup> | High (account quotas) | Very high | Depends on broker size |
+| Replay of past events (history) | No (DLQ only) | Archive and replay<sup>[[15]](#appendix-c-sources)</sup> | **Archive and replay**<sup>[[16]](#appendix-c-sources)</sup> | **Yes** (retention) | No |
+| Delayed delivery | Up to 15 min<sup>[[17]](#appendix-c-sources)</sup> | Up to 15 min (queue level) | Up to 15 min via SQS; longer with Scheduler<sup>[[18]](#appendix-c-sources)</sup> | Build it yourself | Delayed-message plugin |
+| Throughput | Practically unlimited | 300–4,500 calls/s per queue in London<sup>[[19]](#appendix-c-sources)</sup> | High (account quotas) | Very high | Depends on broker size |
 | Servers to run | None | None | None | Brokers (or Serverless) | Brokers |
 | High availability | Built in, across zones | Built in | Built in | 3+ brokers | 3-node cluster |
 | Cost at 1M events/month (section 10) | **≈ $5** | ≈ $6 | ≈ $5 | ≈ $450–550 | ≈ $350 (HA cluster) |
@@ -291,7 +387,7 @@ reconsidered later, a newer version should be re-tested against scenarios 3,
   run. Messages are delivered at least once and in no guaranteed order; both
   are handled in the design (idempotency, and section 9 for ordering).
 - **SNS + SQS FIFO.** Gives strict order per booking and removes duplicates
-  sent within five minutes of each other.<sup>[[13]](#appendix-c-sources)</sup> But a failing event **blocks every later event for the
+  sent within five minutes of each other.<sup>[[20]](#appendix-c-sources)</sup> But a failing event **blocks every later event for the
   same booking** until it reaches the DLQ, throughput is capped per queue, and
   FIFO topics can only feed FIFO queues. Only worth it if a consumer truly
   needs strict order and cannot compare versions (section 9).
@@ -316,7 +412,7 @@ reconsidered later, a newer version should be re-tested against scenarios 3,
 | # | Issue | Fix | Verified by |
 |---|---|---|---|
 | 8.1 | If a consumer's own database was down, every waiting message used up its retries and went to the DLQ after about a minute. | The consumer now pauses receiving until its database answers again, so waiting messages keep their retries. | Scenario 12; automated tests |
-| 8.2 | Queues kept messages for only 4 days (the SQS default<sup>[[12]](#appendix-c-sources)</sup>), so a consumer down for longer would lose events. | Queues now keep messages for 14 days, the SQS maximum, the same as the DLQs. | Queue settings checked live |
+| 8.2 | Queues kept messages for only 4 days (the SQS default<sup>[[19]](#appendix-c-sources)</sup>), so a consumer down for longer would lose events. | Queues now keep messages for 14 days, the SQS maximum, the same as the DLQs. | Queue settings checked live |
 | 8.3 | An event with an invalid `time`, or an empty `id` or `type`, was not rejected the same way as other malformed events. | Now rejected as malformed: retried, then sent to the DLQ. | Automated tests |
 | 8.4 | A publish timeout was logged as "task was canceled", which hides the cause. | Now logged as "SNS did not answer within 5 seconds". | Scenario 3 re-run |
 
@@ -344,7 +440,7 @@ different AWS service, but each needs a decision or a small addition.
 |---|---|---|---|
 | G1 | **Order of events for one booking** (held, confirmed, changed, cancelled) | Standard queues do not keep order. | Add a version number per booking to each event; consumers ignore anything older than what they have seen. Use FIFO only for a consumer that cannot do this. |
 | G2 | **"Every service refreshes its cache" on reference-data changes** | A queue delivers each message to **one** instance of a service, not all of them. | Use short cache lifetimes, or a broadcast channel for cache clean-up. |
-| G3 | **Delayed checks** (for example a payment status check minutes later, with growing delays) | SQS delays are limited to 15 minutes.<sup>[[10]](#appendix-c-sources)</sup> | Up to 15 min: SQS delay. Longer: EventBridge Scheduler.<sup>[[11]](#appendix-c-sources)</sup> |
+| G3 | **Delayed checks** (for example a payment status check minutes later, with growing delays) | SQS delays are limited to 15 minutes.<sup>[[17]](#appendix-c-sources)</sup> | Up to 15 min: SQS delay. Longer: EventBridge Scheduler.<sup>[[18]](#appendix-c-sources)</sup> |
 | G4 | **Alert when an event fails** | No alarms yet. | CloudWatch alarms on DLQ depth, on the age of the oldest message, and on the relay's "still unpublished" error. Without the DLQ alarm, failed events expire unseen after 14 days: the **one remaining way to lose events**. |
 | G5 | **Recovery targets and a standby region** | SNS and SQS are regional. | Keep the outbox in the replicated database: after a failover, the standby relay publishes whatever was not sent. Agree how in-flight queue messages are treated. |
 | G6 | **Events carry only IDs and key facts** (never card data or tokens) | Followed by the POC event, but not enforced. | Add it to the event review checklist and to contract tests. |
@@ -358,22 +454,22 @@ different AWS service, but each needs a decision or a small addition.
 
 ### 10.1 Unit prices
 
-AWS list prices for **EU (London)**, from the AWS Price List API<sup>[[14]](#appendix-c-sources)</sup> on
+AWS list prices for **EU (London)**, from the AWS Price List API<sup>[[21]](#appendix-c-sources)</sup> on
 9 December 2026, in USD, excluding tax.
 
 | Service | Price |
 |---|---|
-| SQS standard | $0.40 per million requests<sup>[[15]](#appendix-c-sources)</sup> |
-| SQS FIFO | $0.50 per million requests<sup>[[15]](#appendix-c-sources)</sup> |
-| SNS standard: publish | $0.50 per million requests<sup>[[16]](#appendix-c-sources)</sup> |
-| SNS standard: delivery to SQS | No delivery charge<sup>[[17]](#appendix-c-sources)</sup> |
-| SNS FIFO | $0.36 per million publishes + $0.0204 per GB; $0.012 per million subscriber messages + $0.0012 per GB<sup>[[16]](#appendix-c-sources)</sup> |
-| EventBridge custom events | $1.00 per million events; delivery to targets in the same account is free<sup>[[18]](#appendix-c-sources)</sup> |
-| Amazon MQ for RabbitMQ | 3-node `mq.m7g.medium` cluster $0.4744 per hour; single `mq.m7g.medium` $0.1581 per hour; storage $0.116 per GB-month<sup>[[19]](#appendix-c-sources)</sup> |
-| Amazon MSK (US East example prices) | `kafka.m7g.large` $0.204 per broker-hour; Serverless $0.75 per cluster-hour plus partition and data charges<sup>[[20]](#appendix-c-sources)</sup> |
-| Free tier (every account) | First 1 million SQS requests<sup>[[21]](#appendix-c-sources)</sup> and 1 million SNS requests<sup>[[17]](#appendix-c-sources)</sup> each month |
+| SQS standard | $0.40 per million requests<sup>[[22]](#appendix-c-sources)</sup> |
+| SQS FIFO | $0.50 per million requests<sup>[[22]](#appendix-c-sources)</sup> |
+| SNS standard: publish | $0.50 per million requests<sup>[[23]](#appendix-c-sources)</sup> |
+| SNS standard: delivery to SQS | No delivery charge<sup>[[24]](#appendix-c-sources)</sup> |
+| SNS FIFO | $0.36 per million publishes + $0.0204 per GB; $0.012 per million subscriber messages + $0.0012 per GB<sup>[[23]](#appendix-c-sources)</sup> |
+| EventBridge custom events | $1.00 per million events; delivery to targets in the same account is free<sup>[[25]](#appendix-c-sources)</sup> |
+| Amazon MQ for RabbitMQ | 3-node `mq.m7g.medium` cluster $0.4744 per hour; single `mq.m7g.medium` $0.1581 per hour; storage $0.116 per GB-month<sup>[[26]](#appendix-c-sources)</sup> |
+| Amazon MSK (US East example prices) | `kafka.m7g.large` $0.204 per broker-hour; Serverless $0.75 per cluster-hour plus partition and data charges<sup>[[27]](#appendix-c-sources)</sup> |
+| Free tier (every account) | First 1 million SQS requests<sup>[[28]](#appendix-c-sources)</sup> and 1 million SNS requests<sup>[[24]](#appendix-c-sources)</sup> each month |
 
-A request covers up to 64 KB, and up to 10 messages per batch.<sup>[[21]](#appendix-c-sources)</sup> Events here are
+A request covers up to 64 KB, and up to 10 messages per batch.<sup>[[28]](#appendix-c-sources)</sup> Events here are
 well under 1 KB.
 
 ### 10.2 Assumptions
@@ -383,7 +479,7 @@ well under 1 KB.
   delete. This counts SNS's delivery as an SQS request, so it errs on the high
   side.
 - **12 consumer instances** (for example 6 services × 2 for availability) each
-  long-poll every 20 seconds while idle:<sup>[[22]](#appendix-c-sources)</sup> about **1.56 million requests a month**
+  long-poll every 20 seconds while idle:<sup>[[29]](#appendix-c-sources)</sup> about **1.56 million requests a month**
   whatever the traffic.
 - Failed messages add one request per retry; at a low failure rate this is
   negligible.
@@ -495,18 +591,25 @@ comes from running this POC.
 5. AWS, "Amazon SNS raw message delivery": <https://docs.aws.amazon.com/sns/latest/dg/sns-large-payload-raw-message-delivery.html>
 6. AWS, "Amazon SNS message filtering": <https://docs.aws.amazon.com/sns/latest/dg/sns-message-filtering.html>
 7. Wolverine (JasperFx): <https://wolverinefx.net/>
-8. AWS, "Amazon SNS FIFO topics": <https://docs.aws.amazon.com/sns/latest/dg/sns-fifo-topics.html>
-9. AWS, "Archiving and replaying events in Amazon EventBridge": <https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-archive.html>
-10. AWS, "Amazon SQS delay queues": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-delay-queues.html>
-11. AWS, "What is Amazon EventBridge Scheduler?": <https://docs.aws.amazon.com/scheduler/latest/UserGuide/what-is-scheduler.html>
-12. AWS, "Amazon SQS message quotas" (FIFO throughput by region, retention): <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html>
-13. AWS, "Exactly-once processing in Amazon SQS": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/FIFO-queues-exactly-once-processing.html>
-14. AWS, "Using the AWS Price List bulk API": <https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/using-the-aws-price-list-bulk-api.html>
-15. AWS Price List API, Amazon SQS, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSQueueService/current/eu-west-2/index.json>
-16. AWS Price List API, Amazon SNS, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonSNS/current/eu-west-2/index.json>
-17. AWS, "Amazon SNS pricing" (free tier, no charge for deliveries to SQS): <https://aws.amazon.com/sns/pricing/>
-18. AWS Price List API, Amazon EventBridge, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSEvents/current/eu-west-2/index.json>
-19. AWS Price List API, Amazon MQ, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonMQ/current/eu-west-2/index.json>
-20. AWS, "Amazon MSK pricing" (US East example prices): <https://aws.amazon.com/msk/pricing/>
-21. AWS, "Amazon SQS pricing" (free tier, 64 KB request size, batches): <https://aws.amazon.com/sqs/pricing/>
-22. AWS, "Amazon SQS short and long polling": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-short-and-long-polling.html>
+8. .NET release metadata (support end dates): <https://builds.dotnet.microsoft.com/dotnet/release-metadata/releases-index.json>
+9. NuGet, WolverineFx packages (versions and target frameworks): <https://www.nuget.org/packages/WolverineFx>
+10. Wolverine documentation, "MySQL Integration": <https://wolverinefx.net/guide/durability/mysql.html>
+11. NuGet, Pomelo.EntityFrameworkCore.MySql (supported EF Core versions): <https://www.nuget.org/packages/Pomelo.EntityFrameworkCore.MySql>
+12. NuGet, MySql.EntityFrameworkCore (Oracle; depends on MySql.Data): <https://www.nuget.org/packages/MySql.EntityFrameworkCore>
+13. Wolverine documentation, "SQS dead letter queues": <https://wolverinefx.net/guide/messaging/transports/sqs/deadletterqueues.html>
+14. Wolverine issue tracker: <https://github.com/JasperFx/wolverine/issues>
+15. AWS, "Amazon SNS FIFO topics": <https://docs.aws.amazon.com/sns/latest/dg/sns-fifo-topics.html>
+16. AWS, "Archiving and replaying events in Amazon EventBridge": <https://docs.aws.amazon.com/eventbridge/latest/userguide/eb-archive.html>
+17. AWS, "Amazon SQS delay queues": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-delay-queues.html>
+18. AWS, "What is Amazon EventBridge Scheduler?": <https://docs.aws.amazon.com/scheduler/latest/UserGuide/what-is-scheduler.html>
+19. AWS, "Amazon SQS message quotas" (FIFO throughput by region, retention): <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/quotas-messages.html>
+20. AWS, "Exactly-once processing in Amazon SQS": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/FIFO-queues-exactly-once-processing.html>
+21. AWS, "Using the AWS Price List bulk API": <https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/using-the-aws-price-list-bulk-api.html>
+22. AWS Price List API, Amazon SQS, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSQueueService/current/eu-west-2/index.json>
+23. AWS Price List API, Amazon SNS, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonSNS/current/eu-west-2/index.json>
+24. AWS, "Amazon SNS pricing" (free tier, no charge for deliveries to SQS): <https://aws.amazon.com/sns/pricing/>
+25. AWS Price List API, Amazon EventBridge, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AWSEvents/current/eu-west-2/index.json>
+26. AWS Price List API, Amazon MQ, EU (London): <https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonMQ/current/eu-west-2/index.json>
+27. AWS, "Amazon MSK pricing" (US East example prices): <https://aws.amazon.com/msk/pricing/>
+28. AWS, "Amazon SQS pricing" (free tier, 64 KB request size, batches): <https://aws.amazon.com/sqs/pricing/>
+29. AWS, "Amazon SQS short and long polling": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-short-and-long-polling.html>
