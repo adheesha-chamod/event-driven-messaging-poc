@@ -11,6 +11,27 @@ needed.
 The results, the alternatives compared and the cost estimate are in the
 [POC report](docs/poc-report.md).
 
+## Branches
+
+The POC was built in steps, one branch each. Every branch runs on its own,
+with its own README, tests and report.
+
+| Branch | Database | Messaging | Status |
+|---|---|---|---|
+| [`main`](https://github.com/adheesha-chamod/event-driven-messaging-poc/tree/main) | MySQL 8.4 | Hand-written library (official AWS SDK, plain SQL outbox and consumer), CloudEvents on the wire | First result; same code as `mysql-db` |
+| [`mysql-db`](https://github.com/adheesha-chamod/event-driven-messaging-poc/tree/mysql-db) | MySQL 8.4 | Same as `main` | Kept as the MySQL baseline |
+| [`postgres-db`](https://github.com/adheesha-chamod/event-driven-messaging-poc/tree/postgres-db) | PostgreSQL 18 | The hand-written library moved to PostgreSQL; a new UUIDv7 per event and an `Idempotency-Key` header per request | Fallback if Wolverine is ruled out |
+| [`wolverine`](https://github.com/adheesha-chamod/event-driven-messaging-poc/tree/wolverine) | PostgreSQL 18 | [Wolverine](https://wolverinefx.net/) 6.68.1 with its own outbox, inbox, retries and message format; dead letters read and replayed from PostgreSQL | **Recommended**: no custom wire code and no work-arounds |
+
+To try a branch, check it out and follow its README:
+
+```powershell
+git switch wolverine
+```
+
+The `wolverine` branch's report explains how the POC got from one branch to
+the next, and why Wolverine failed on MySQL but works on PostgreSQL.
+
 ## Prerequisites
 
 | Tool | Version | Used for |
