@@ -4,7 +4,7 @@ using Contracts;
 using Messaging.Outbox;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
-using MySqlConnector;
+using System.Data.Common;
 
 namespace Booking.Api.Controllers;
 
@@ -22,13 +22,16 @@ public sealed class PaymentStatusChecksController(
     /// Schedules the status check for a card payment that has just started: a
     /// PaymentStatusCheckDue event published after Payments:StatusCheckDelay.
     /// The wait is kept in the outbox table, so a restart does not lose it.
-    /// Scheduling the same payment again schedules nothing new.
+    /// A retry with the same Idempotency-Key schedules nothing new; a different
+    /// request with it gets 422.
     /// </summary>
     [HttpPost]
     [ProducesResponseType<EventAccepted>(StatusCodes.Status202Accepted)]
+    [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
     public async Task<IActionResult> Schedule(
         [RegularExpression("^[A-Z0-9-]{4,40}$")] string paymentRef,
+        [FromHeader(Name = Idempotency.Header), Required, StringLength(IdempotencyKey.MaxLength)] string idempotencyKey,
         ScheduleCheckRequest request,
         CancellationToken ct)
     {
@@ -38,10 +41,15 @@ public sealed class PaymentStatusChecksController(
 
         try
         {
-            var (cloudEvent, isNew) = await outbox.RaiseAsync(check, key: paymentRef, ct, delay: delay);
+            var (cloudEvent, isNew) = await outbox.RaiseAsync(check, ct, delay: delay,
+                idempotencyKey: IdempotencyKey.For(idempotencyKey, new { paymentRef, request }));
             return Accepted(new EventAccepted(cloudEvent.Id, cloudEvent.Type, isNew, isNew ? now + delay : null));
         }
-        catch (MySqlException e)
+        catch (IdempotencyKeyReusedException e)
+        {
+            return Idempotency.KeyReused(this, e);
+        }
+        catch (DbException e)
         {
             logger.LogError(e, "Could not schedule the status check for payment {PaymentRef}", paymentRef);
             return Problem("The check could not be saved; retry the request.",

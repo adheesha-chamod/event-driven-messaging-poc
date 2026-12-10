@@ -12,21 +12,21 @@ using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
-using MySqlConnector;
+using Npgsql;
 using NSubstitute;
 
 namespace Booking.Api.Tests;
 
-public sealed class BookingConfirmationTests(MySqlFixture mySql) : IAsyncLifetime
+public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncLifetime
 {
     private const string TopicArn = "arn:aws:sns:us-east-1:000000000000:booking-events";
-    private MySqlDataSource _db = null!;
+    private NpgsqlDataSource _db = null!;
     private BookingApi _api = null!;
     private HttpClient _client = null!;
 
     public async ValueTask InitializeAsync()
     {
-        _db = await mySql.CreateDatabaseAsync("outbox_events.sql");
+        _db = await postgres.CreateDatabaseAsync("outbox_events.sql");
         _api = new BookingApi(_db.ConnectionString);
         _client = _api.CreateClient();
     }
@@ -38,13 +38,33 @@ public sealed class BookingConfirmationTests(MySqlFixture mySql) : IAsyncLifetim
         await _db.DisposeAsync();
     }
 
-    private static object Body(decimal totalAmount = 125.5m, string? currency = "USD", int passengerCount = 2) =>
-        new { bookingId = Guid.NewGuid(), totalAmount, currency, passengerCount };
+    private static readonly Guid BookingId = Guid.Parse("0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90");
+
+    private static object Body(
+        decimal totalAmount = 125.5m, string? currency = "USD", int passengerCount = 2, long bookingVersion = 1) =>
+        new { bookingId = BookingId, bookingVersion, totalAmount, currency, passengerCount };
 
     private static string NewPnr() => Guid.NewGuid().ToString("N")[..6].ToUpperInvariant();
 
-    private Task<HttpResponseMessage> ConfirmAsync(string pnr, object? body = null) =>
-        _client.PostAsJsonAsync($"/v1/bookings/{pnr}/confirmation", body ?? Body(), TestContext.Current.CancellationToken);
+    private static string NewKey() => Guid.NewGuid().ToString();
+
+    /// <summary>POSTs <paramref name="body"/> as JSON with an Idempotency-Key, a new one unless given.</summary>
+    private static Task<HttpResponseMessage> PostAsync(HttpClient client, string url, object body, string? key = "")
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = JsonContent.Create(body) };
+        if (key is not null)
+        {
+            request.Headers.Add("Idempotency-Key", key == "" ? NewKey() : key);
+        }
+
+        return client.SendAsync(request, TestContext.Current.CancellationToken);
+    }
+
+    private Task<HttpResponseMessage> ConfirmAsync(string pnr, object? body = null, string? key = "") =>
+        PostAsync(_client, $"/v1/bookings/{pnr}/confirmation", body ?? Body(), key);
+
+    private static async Task<JsonNode> JsonAsync(HttpResponseMessage response) =>
+        JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
 
     private Task<long> OutboxCountAsync() => _db.ScalarAsync<long>("SELECT COUNT(*) FROM outbox_events");
 
@@ -61,30 +81,78 @@ public sealed class BookingConfirmationTests(MySqlFixture mySql) : IAsyncLifetim
         Assert.True((bool)json["isNew"]!);
         var body = await _db.ScalarAsync<string>("SELECT body FROM outbox_events WHERE id = @id", ("@id", (string)json["eventId"]!));
         var data = CloudEvent.Parse(body!).ReadData<Contracts.BookingConfirmed>();
-        Assert.Equal((pnr, 125.5m, 2), (data.Pnr, data.TotalAmount, data.PassengerCount));
+        Assert.Equal((pnr, 1L, 125.5m, 2), (data.Pnr, data.BookingVersion, data.TotalAmount, data.PassengerCount));
     }
 
     [Fact]
-    public async Task Confirming_the_same_booking_again_returns_the_same_event_and_saves_nothing_new()
+    public async Task Retry_with_the_same_idempotency_key_returns_the_same_event_and_saves_nothing_new()
     {
         var pnr = NewPnr();
-        var first = JsonNode.Parse(await (await ConfirmAsync(pnr)).Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
+        var key = NewKey();
+        var first = await JsonAsync(await ConfirmAsync(pnr, key: key));
 
-        var response = await ConfirmAsync(pnr);
+        var response = await ConfirmAsync(pnr, key: key);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        var second = JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
+        var second = await JsonAsync(response);
         Assert.Equal((string?)first["eventId"], (string?)second["eventId"]);
         Assert.False((bool)second["isNew"]!);
         Assert.Equal(1, await OutboxCountAsync());
     }
 
     [Fact]
-    public async Task Parallel_confirmations_of_one_booking_raise_one_event()
+    public async Task Each_new_request_for_the_same_booking_raises_its_own_event()
     {
         var pnr = NewPnr();
 
-        var responses = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => ConfirmAsync(pnr)));
+        var first = await JsonAsync(await ConfirmAsync(pnr, Body(bookingVersion: 1)));
+        var second = await JsonAsync(await ConfirmAsync(pnr, Body(bookingVersion: 2)));
+
+        Assert.True((bool)first["isNew"]! && (bool)second["isNew"]!);
+        Assert.NotEqual((string?)first["eventId"], (string?)second["eventId"]);
+        Assert.Equal(2, await OutboxCountAsync());
+    }
+
+    [Fact]
+    public async Task Same_idempotency_key_with_a_different_request_is_refused_with_422()
+    {
+        var pnr = NewPnr();
+        var key = NewKey();
+        await ConfirmAsync(pnr, Body(totalAmount: 125.5m), key);
+
+        var response = await ConfirmAsync(pnr, Body(totalAmount: 99m), key);
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
+        Assert.Contains("Idempotency-Key", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(1, await OutboxCountAsync());
+    }
+
+    [Fact]
+    public async Task Request_without_an_idempotency_key_is_rejected()
+    {
+        var response = await ConfirmAsync(NewPnr(), key: null);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("Idempotency-Key", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(0, await OutboxCountAsync());
+    }
+
+    [Fact]
+    public async Task Idempotency_key_longer_than_200_characters_is_rejected()
+    {
+        var response = await ConfirmAsync(NewPnr(), key: new string('k', 201));
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(0, await OutboxCountAsync());
+    }
+
+    [Fact]
+    public async Task Parallel_retries_with_one_idempotency_key_raise_one_event()
+    {
+        var pnr = NewPnr();
+        var key = NewKey();
+
+        var responses = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => ConfirmAsync(pnr, key: key)));
 
         Assert.All(responses, r => Assert.Equal(HttpStatusCode.Accepted, r.StatusCode));
         var bodies = await Task.WhenAll(responses.Select(r => r.Content.ReadAsStringAsync()));
@@ -151,7 +219,9 @@ public sealed class BookingConfirmationTests(MySqlFixture mySql) : IAsyncLifetim
         { "currency too long", Body(currency: "USDD") },
         { "no currency", Body(currency: null) },
         { "no passengers", Body(passengerCount: 0) },
-        { "too many passengers", Body(passengerCount: 10) }
+        { "too many passengers", Body(passengerCount: 10) },
+        { "no booking version", new { bookingId = BookingId, totalAmount = 1m, currency = "USD", passengerCount = 1 } },
+        { "zero booking version", Body(bookingVersion: 0) }
     };
 
     [Theory]
@@ -170,8 +240,13 @@ public sealed class BookingConfirmationTests(MySqlFixture mySql) : IAsyncLifetim
     [InlineData("[]")]
     public async Task Unreadable_request_body_is_rejected(string body)
     {
-        var response = await _client.PostAsync($"/v1/bookings/{NewPnr()}/confirmation",
-            new StringContent(body, Encoding.UTF8, "application/json"), TestContext.Current.CancellationToken);
+        var request = new HttpRequestMessage(HttpMethod.Post, $"/v1/bookings/{NewPnr()}/confirmation")
+        {
+            Content = new StringContent(body, Encoding.UTF8, "application/json"),
+            Headers = { { "Idempotency-Key", NewKey() } }
+        };
+
+        var response = await _client.SendAsync(request, TestContext.Current.CancellationToken);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Equal(0, await OutboxCountAsync());
@@ -180,11 +255,10 @@ public sealed class BookingConfirmationTests(MySqlFixture mySql) : IAsyncLifetim
     [Fact]
     public async Task Booking_is_refused_with_503_when_the_database_is_down()
     {
-        await using var api = new BookingApi(MySqlFixture.UnreachableConnectionString);
+        await using var api = new BookingApi(PostgresFixture.UnreachableConnectionString);
         using var client = api.CreateClient();
 
-        var response = await client.PostAsJsonAsync($"/v1/bookings/{NewPnr()}/confirmation", Body(),
-            TestContext.Current.CancellationToken);
+        var response = await PostAsync(client, $"/v1/bookings/{NewPnr()}/confirmation", Body());
 
         Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
         Assert.Contains("retry", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
@@ -198,20 +272,32 @@ public sealed class BookingConfirmationTests(MySqlFixture mySql) : IAsyncLifetim
     {
         var pnr = NewPnr();
 
-        var response = await _client.PostAsJsonAsync($"/v1/bookings/{pnr}/cancellation",
-            new { bookingId = Guid.NewGuid(), reason = "Customer request" }, TestContext.Current.CancellationToken);
+        var response = await PostAsync(_client, $"/v1/bookings/{pnr}/cancellation",
+            new { bookingId = BookingId, bookingVersion = 3, reason = "Customer request" });
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
+        var json = await JsonAsync(response);
         Assert.Equal("booking.cancelled.v1", (string?)json["eventType"]);
         Assert.Equal("booking-events", await _db.ScalarAsync<string>("SELECT topic FROM outbox_events WHERE id = @id", ("@id", (string)json["eventId"]!)));
+        var body = await _db.ScalarAsync<string>("SELECT body FROM outbox_events WHERE id = @id", ("@id", (string)json["eventId"]!));
+        Assert.Equal(3L, CloudEvent.Parse(body!).ReadData<Contracts.BookingCancelled>().BookingVersion);
+    }
+
+    [Fact]
+    public async Task Cancellation_without_an_idempotency_key_is_rejected()
+    {
+        var response = await PostAsync(_client, $"/v1/bookings/{NewPnr()}/cancellation",
+            new { bookingId = BookingId, bookingVersion = 3, reason = "Customer request" }, key: null);
+
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(0, await OutboxCountAsync());
     }
 
     [Fact]
     public async Task Payment_status_check_is_scheduled_for_after_the_configured_delay()
     {
-        var response = await _client.PostAsJsonAsync("/v1/payments/PAY-1001/status-check", new { pnr = "ABC123" },
-            TestContext.Current.CancellationToken);
+        var key = NewKey();
+        var response = await PostAsync(_client, "/v1/payments/PAY-1001/status-check", new { pnr = "ABC123" }, key);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
@@ -219,12 +305,12 @@ public sealed class BookingConfirmationTests(MySqlFixture mySql) : IAsyncLifetim
         Assert.NotNull(json["dueAt"]);
         Assert.Equal(1L, await _db.ScalarAsync<long>(
             "SELECT COUNT(*) FROM outbox_events WHERE id = @id AND topic = 'payment-events' AND sent_at IS NULL " +
-            "AND TIMESTAMPDIFF(SECOND, created_at, due_at) BETWEEN 599 AND 601", ("@id", (string)json["eventId"]!)));
+            "AND EXTRACT(EPOCH FROM due_at - created_at) BETWEEN 599 AND 601", ("@id", (string)json["eventId"]!)));
 
-        // Scheduling the same payment again schedules nothing new.
-        var again = JsonNode.Parse(await (await _client.PostAsJsonAsync("/v1/payments/PAY-1001/status-check", new { pnr = "ABC123" },
-            TestContext.Current.CancellationToken)).Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
+        // A retry with the same key schedules nothing new.
+        var again = await JsonAsync(await PostAsync(_client, "/v1/payments/PAY-1001/status-check", new { pnr = "ABC123" }, key));
         Assert.False((bool)again["isNew"]!);
+        Assert.Equal((string?)json["eventId"], (string?)again["eventId"]);
         Assert.Null(again["dueAt"]);
     }
 

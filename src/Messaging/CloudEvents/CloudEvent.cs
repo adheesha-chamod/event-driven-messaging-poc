@@ -1,5 +1,4 @@
 using System.Reflection;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -33,21 +32,17 @@ public sealed record CloudEvent(string Id, string Type, string Source, DateTimeO
         ?? throw new InvalidOperationException($"{eventType.Name} needs an [EventType] attribute.");
 
     /// <summary>
-    /// Builds the event's CloudEvent. The ID is derived from the type and
-    /// <paramref name="key"/> (the business key, such as the PNR), so the same
-    /// event raised twice gets the same ID and consumers handle it once.
+    /// Builds the event's CloudEvent with a new ID: a UUIDv7, so IDs sort by
+    /// time. Every event is unique; a retried request is recognised by its
+    /// idempotency key in the outbox, not by the event ID.
     /// </summary>
-    public static CloudEvent Create<TEvent>(TEvent data, string key, string source, DateTimeOffset time)
-        where TEvent : notnull
-    {
-        var type = TypeOf(typeof(TEvent));
-        return new CloudEvent(
-            DeterministicId(type, key).ToString(),
-            type,
+    public static CloudEvent Create<TEvent>(TEvent data, string source, DateTimeOffset time)
+        where TEvent : notnull =>
+        new(Guid.CreateVersion7(time).ToString(),
+            TypeOf(typeof(TEvent)),
             source,
             time,
             JsonSerializer.SerializeToElement(data, Json));
-    }
 
     public string ToJson()
     {
@@ -114,21 +109,4 @@ public sealed record CloudEvent(string Id, string Type, string Source, DateTimeO
                                                  && value.GetString() is { Length: > 0 } text
             ? text
             : throw new JsonException($"The CloudEvent has no \"{name}\".");
-
-    // RFC 9562 version 5 (SHA-1, name-based) UUID in a namespace of our own.
-    private static readonly Guid IdNamespace = new("6f1c2a4e-3b7d-5e8f-9a0b-1c2d3e4f5a6b");
-
-    private static Guid DeterministicId(string type, string key)
-    {
-        var name = Encoding.UTF8.GetBytes($"{type}:{key}");
-        var input = new byte[16 + name.Length];
-        IdNamespace.TryWriteBytes(input, bigEndian: true, out _);
-        name.CopyTo(input, 16);
-
-        Span<byte> hash = stackalloc byte[20];
-        SHA1.HashData(input, hash);
-        hash[6] = (byte)((hash[6] & 0x0F) | 0x50);
-        hash[8] = (byte)((hash[8] & 0x3F) | 0x80);
-        return new Guid(hash[..16], bigEndian: true);
-    }
 }

@@ -3,7 +3,7 @@ using Amazon.SimpleNotificationService.Model;
 using Messaging.Aws;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using MySqlConnector;
+using Npgsql;
 
 namespace Messaging.Outbox;
 
@@ -14,7 +14,7 @@ namespace Messaging.Outbox;
 /// instances of the service never publish the same row at once.
 /// </summary>
 public sealed class OutboxRelay(
-    MySqlDataSource dataSource,
+    NpgsqlDataSource dataSource,
     IAmazonSimpleNotificationService sns,
     TopicArns topicArns,
     OutboxSignal signal,
@@ -70,11 +70,11 @@ public sealed class OutboxRelay(
         await using var transaction = await connection.BeginTransactionAsync(ct);
 
         var pending = new List<PendingEvent>();
-        await using (var select = new MySqlCommand(
+        await using (var select = new NpgsqlCommand(
             """
             SELECT id, type, topic, body, attempts, due_at
             FROM outbox_events
-            WHERE sent_at IS NULL AND next_attempt_at <= UTC_TIMESTAMP(6)
+            WHERE sent_at IS NULL AND next_attempt_at <= clock_timestamp()
             ORDER BY due_at
             LIMIT @batch
             FOR UPDATE SKIP LOCKED
@@ -112,7 +112,7 @@ public sealed class OutboxRelay(
                 }, timeout.Token);
 
                 await ExecuteAsync(connection, transaction,
-                    "UPDATE outbox_events SET sent_at = UTC_TIMESTAMP(6), attempts = attempts + 1, last_error = NULL WHERE id = @id",
+                    "UPDATE outbox_events SET sent_at = clock_timestamp(), attempts = attempts + 1, last_error = NULL WHERE id = @id",
                     ct, ("@id", item.Id));
                 logger.LogInformation("Published event {EventId} ({EventType}) to {Topic}", item.Id, item.Type, item.Topic);
             }
@@ -133,7 +133,7 @@ public sealed class OutboxRelay(
     }
 
     private async Task RecordFailureAsync(
-        MySqlConnection connection, MySqlTransaction transaction, PendingEvent item, Exception e, CancellationToken ct)
+        NpgsqlConnection connection, NpgsqlTransaction transaction, PendingEvent item, Exception e, CancellationToken ct)
     {
         var attempts = item.Attempts + 1;
         var delay = TimeSpan.FromSeconds(Math.Min(Math.Pow(2, attempts - 1), MaxRetryDelay.TotalSeconds));
@@ -141,14 +141,14 @@ public sealed class OutboxRelay(
             """
             UPDATE outbox_events
             SET attempts = @attempts,
-                next_attempt_at = TIMESTAMPADD(MICROSECOND, @delayMicroseconds, UTC_TIMESTAMP(6)),
+                next_attempt_at = clock_timestamp() + @delay,
                 last_error = @error
             WHERE id = @id
             """,
             ct,
             ("@id", item.Id),
             ("@attempts", attempts),
-            ("@delayMicroseconds", (long)(delay.TotalMilliseconds * 1000)),
+            ("@delay", delay),
             ("@error", Truncate($"{e.GetType().Name}: {e.Message}", 1000)));
 
         // Counted from when the event was due, so a delayed event is not
@@ -172,8 +172,11 @@ public sealed class OutboxRelay(
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
         var deleted = await ExecuteAsync(connection, null,
-            "DELETE FROM outbox_events WHERE sent_at < TIMESTAMPADD(SECOND, -@retentionSeconds, UTC_TIMESTAMP(6)) LIMIT 1000",
-            ct, ("@retentionSeconds", (long)Topology.OutboxRetention.TotalSeconds));
+            """
+            DELETE FROM outbox_events
+            WHERE id IN (SELECT id FROM outbox_events WHERE sent_at < clock_timestamp() - @retention LIMIT 1000)
+            """,
+            ct, ("@retention", Topology.OutboxRetention));
         if (deleted > 0)
         {
             logger.LogInformation("Deleted {Count} published events older than {Retention}", deleted, Topology.OutboxRetention);
@@ -181,10 +184,10 @@ public sealed class OutboxRelay(
     }
 
     private static async Task<int> ExecuteAsync(
-        MySqlConnection connection, MySqlTransaction? transaction, string sql, CancellationToken ct,
+        NpgsqlConnection connection, NpgsqlTransaction? transaction, string sql, CancellationToken ct,
         params (string Name, object Value)[] parameters)
     {
-        await using var command = new MySqlCommand(sql, connection, transaction);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
         foreach (var (name, value) in parameters)
         {
             command.Parameters.AddWithValue(name, value);

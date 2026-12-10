@@ -4,7 +4,7 @@ A proof of concept for event-driven communication between .NET services on AWS
 (SNS and SQS), in an airline booking domain. A booking API raises a "booking
 confirmed" event, and two worker services receive it.
 
-Everything runs on your machine: MySQL and an AWS emulator run in Docker, and
+Everything runs on your machine: PostgreSQL and an AWS emulator run in Docker, and
 the .NET services run with `dotnet run` or from your IDE. No AWS account is
 needed.
 
@@ -16,23 +16,26 @@ The results, the alternatives compared and the cost estimate are in the
 | Tool | Version | Used for |
 |---|---|---|
 | [.NET SDK](https://dotnet.microsoft.com/download/dotnet/10.0) | 10.0 | Building, running and testing the services |
-| [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine with Compose v2) | Recent | MySQL, the AWS emulator, and the tests' throwaway database |
+| [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine with Compose v2) | Recent | PostgreSQL, the AWS emulator, and the tests' throwaway database |
 | [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) | Optional | Looking at queues and replaying failed messages |
 | An HTTP client | Optional | Sending requests: the `.http` file works in Visual Studio, Rider and VS Code (REST Client) |
 
-These local ports must be free: **3310** (MySQL), **9297** (AWS emulator) and
+These local ports must be free: **5433** (PostgreSQL), **9297** (AWS emulator) and
 **5000** (booking API).
 
 ## Get started
 
-1. Start MySQL and the AWS emulator:
+1. Start PostgreSQL and the AWS emulator:
 
    ```powershell
    docker compose up -d
    ```
 
+   The database is PostgreSQL 18 (`postgres:18-alpine`), the newest major
+   version Aurora PostgreSQL supports, so the same SQL runs on AWS.
+
    The first start builds the emulator image, which takes a few minutes. Check
-   that both containers are running (MySQL shows `healthy`):
+   that both containers are running (PostgreSQL shows `healthy`):
 
    ```powershell
    docker compose ps
@@ -76,7 +79,7 @@ Confirm a booking with the requests in
 PowerShell:
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri http://localhost:5000/v1/bookings/ABC123/confirmation -ContentType application/json -Body '{"bookingId":"0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90","totalAmount":125.5,"currency":"USD","passengerCount":2}'
+Invoke-RestMethod -Method Post -Uri http://localhost:5000/v1/bookings/ABC123/confirmation -ContentType application/json -Headers @{ 'Idempotency-Key' = [guid]::NewGuid() } -Body '{"bookingId":"0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90","bookingVersion":1,"totalAmount":125.5,"currency":"USD","passengerCount":2}'
 ```
 
 What to expect:
@@ -85,8 +88,15 @@ What to expect:
 - Within a second or two, the Notifications worker logs
   `Sending itinerary for booking ABC123` and the Reporting worker logs
   `Recorded sale for booking ABC123`.
-- Sending the same request again returns the same event ID with
-  `"isNew": false`, and the workers log nothing new.
+- Every POST needs an `Idempotency-Key` header; without one the API returns
+  **400**. Retrying with the same key returns the same event ID with
+  `"isNew": false`, and the workers log nothing new. The same key with a
+  different request returns **422**. A new key is a new event, even for the
+  same booking.
+- `bookingVersion` is the booking's version, raised by every change. Events
+  can arrive out of order: Notifications skips an event older than one it has
+  handled (no itinerary after a cancellation), while Reporting records every
+  event. The `.http` file has an out-of-order example.
 - An invalid request (for example a PNR that isn't 6 upper-case letters or
   digits) returns **400**.
 - Cancelling the booking (`POST /v1/bookings/ABC123/cancellation`, in the
@@ -141,7 +151,7 @@ aws sqs get-queue-attributes --queue-url https://127.0.0.1:9297/000000000000/rep
 
 ## Test
 
-Docker must be running: the tests start their own MySQL container and don't
+Docker must be running: the tests start their own PostgreSQL container and don't
 use the one from `docker compose`. They don't need the AWS emulator.
 
 Run all tests:
@@ -162,12 +172,12 @@ Run one test class:
 dotnet test --project tests/Messaging.Tests --filter-class Messaging.Tests.EventConsumerTests
 ```
 
-The first run downloads the `mysql:8.4` image. A full run takes about a minute,
+The first run downloads the `postgres:18-alpine` image. A full run takes about a minute,
 because some tests wait out real retry delays and timeouts.
 
 | Project | Covers |
 |---|---|
-| `tests/Messaging.Tests` | Event format and IDs, retry settings and their checks, saving and publishing events (including SNS outages, delayed events, and EF Core 10 transactions with Oracle's MySQL provider), receiving events (several types on one queue, success, duplicates, failures and retries, malformed messages, timeouts, database outages), and local queue setup |
+| `tests/Messaging.Tests` | Event format and IDs, retry settings and their checks, saving and publishing events (including SNS outages, delayed events, and EF Core 10 transactions with the Npgsql provider), receiving events (several types on one queue, success, duplicates, failures and retries, malformed messages, timeouts, database outages), and local queue setup |
 | `tests/Booking.Api.Tests` | The booking API: confirmation (accepted, repeated and parallel requests, validation errors, SNS down, database down), cancellation, and scheduling a payment status check |
 
 ## Stop and clean up
@@ -178,7 +188,7 @@ Stop the services with `Ctrl+C` in each terminal, then stop the containers:
 docker compose down
 ```
 
-To also delete the MySQL data:
+To also delete the PostgreSQL data:
 
 ```powershell
 docker compose down -v
@@ -193,7 +203,7 @@ docker compose down -v
 | `src/Contracts` | The shared event definitions |
 | `src/Messaging` | Shared messaging code used by all three services |
 | `tests/` | Automated tests |
-| `docker/`, `docker-compose.yml` | Local MySQL and AWS emulator |
+| `docker/`, `docker-compose.yml` | Local PostgreSQL and AWS emulator |
 
 ## Troubleshooting
 
@@ -201,6 +211,6 @@ docker compose down -v
 |---|---|
 | A service fails at startup with a TLS, certificate or signature error | The AWS emulator was restarted. Restart the services. |
 | A service can't find its connection string or emulator settings | Run it with its launch profile (`dotnet run --project ...`), not `--no-launch-profile`. |
-| `docker compose up` reports a port already in use | Free port 3310, 9297 or 5000, or stop the other program using it. |
+| `docker compose up` reports a port already in use | Free port 5433, 9297 or 5000, or stop the other program using it. |
 | Tests fail with a Docker error | Start Docker Desktop and run the tests again. |
 | The build fails with "file is locked" | Stop the running services first, then build. |

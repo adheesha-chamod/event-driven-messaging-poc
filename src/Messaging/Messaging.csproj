@@ -5,7 +5,7 @@
     <PackageReference Include="AWSSDK.SQS" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Options.ConfigurationExtensions" />
-    <PackageReference Include="MySqlConnector" />
+    <PackageReference Include="Npgsql.DependencyInjection" />
   </ItemGroup>
 
   <ItemGroup>

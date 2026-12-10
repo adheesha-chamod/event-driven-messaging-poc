@@ -4,7 +4,11 @@ using Microsoft.Extensions.Options;
 
 namespace Reporting.Worker;
 
-/// <summary>Stands in for the reporting service: logs each confirmed sale.</summary>
+/// <summary>
+/// Stands in for the reporting service: logs each confirmed sale. Reporting
+/// records every event whatever order it arrives in, so it does not skip older
+/// booking versions.
+/// </summary>
 public sealed class BookingConfirmedHandler(
     IOptionsMonitor<FailureDemoOptions> failureDemo,
     ILogger<BookingConfirmedHandler> logger) : IEventHandler<BookingConfirmed>
@@ -21,8 +25,8 @@ public sealed class BookingConfirmedHandler(
         }
 
         logger.LogInformation(
-            "Recorded sale for booking {Pnr}: {Amount} {Currency}, event {EventId}",
-            message.Pnr, message.TotalAmount, message.Currency, context.EventId);
+            "Recorded sale for booking {Pnr} (version {Version}): {Amount} {Currency}, event {EventId}",
+            message.Pnr, message.BookingVersion, message.TotalAmount, message.Currency, context.EventId);
         return Task.CompletedTask;
     }
 }

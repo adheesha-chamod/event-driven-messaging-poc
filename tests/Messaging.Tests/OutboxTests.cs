@@ -6,33 +6,33 @@ using Messaging.CloudEvents;
 using Messaging.Outbox;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
-using MySqlConnector;
+using Npgsql;
 using NSubstitute;
 
 namespace Messaging.Tests;
 
-public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
+public sealed class OutboxTests(PostgresFixture postgres) : IAsyncLifetime
 {
     private const string TopicArn = "arn:aws:sns:us-east-1:000000000000:booking-events";
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     private readonly IAmazonSimpleNotificationService _sns = Substitute.For<IAmazonSimpleNotificationService>();
     private readonly OutboxSignal _signal = new();
-    private MySqlDataSource _db = null!;
+    private NpgsqlDataSource _db = null!;
 
     public async ValueTask InitializeAsync()
     {
-        _db = await mySql.CreateDatabaseAsync("outbox_events.sql");
+        _db = await postgres.CreateDatabaseAsync("outbox_events.sql");
         _sns.CreateTopicAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
             .Returns(new CreateTopicResponse { TopicArn = TopicArn });
     }
 
     public ValueTask DisposeAsync() => _db.DisposeAsync();
 
-    private EventOutbox Outbox(MySqlDataSource? db = null)
+    private EventOutbox Outbox(NpgsqlDataSource? db = null)
     {
         var environment = Substitute.For<IHostEnvironment>();
         environment.ApplicationName.Returns("booking-api");
-        return new EventOutbox(db ?? _db, new EventRoutes().Publish<BookingConfirmed>("booking-events"), _signal,
+        return new EventOutbox(db ?? _db, new EventRoutes().Publish<BookingConfirmed>("booking-events").Publish<BookingCancelled>("booking-events"), _signal,
             TimeProvider.System, environment, NullLogger<EventOutbox>.Instance);
     }
 
@@ -66,7 +66,7 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
     {
         var pnr = NewPnr();
 
-        var (cloudEvent, isNew) = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct);
+        var (cloudEvent, isNew) = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct);
 
         Assert.True(isNew);
         Assert.Equal("booking-events", await _db.ScalarAsync<string>("SELECT topic FROM outbox_events WHERE id = @id", ("@id", cloudEvent.Id)));
@@ -77,31 +77,107 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Raising_the_same_event_again_saves_nothing_new_and_keeps_the_first_version()
+    public async Task Every_raise_without_an_idempotency_key_saves_a_new_event()
     {
         var pnr = NewPnr();
-        var first = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct);
 
-        var second = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr) with { TotalAmount = 1m }, pnr, Ct);
+        var first = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct);
+        var second = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr) with { BookingVersion = 2 }, Ct);
 
-        Assert.False(second.IsNew);
-        Assert.Equal(first.Event.Id, second.Event.Id);
-        Assert.Equal(1, await CountAsync());
-        var body = await _db.ScalarAsync<string>("SELECT body FROM outbox_events WHERE id = @id", ("@id", first.Event.Id));
-        Assert.Equal(125.5m, CloudEvent.Parse(body!).ReadData<BookingConfirmed>().TotalAmount);
+        Assert.True(first.IsNew && second.IsNew);
+        Assert.NotEqual(first.Event.Id, second.Event.Id);
+        Assert.Equal(2, await CountAsync());
     }
 
     [Fact]
-    public async Task Parallel_raises_for_one_booking_save_one_event()
+    public async Task Same_idempotency_key_returns_the_first_event_and_saves_nothing_new()
     {
         var pnr = NewPnr();
+        var key = IdempotencyKey.For("key-1", new { pnr });
+        var first = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, idempotencyKey: key);
+
+        var second = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, idempotencyKey: key);
+
+        Assert.True(first.IsNew);
+        Assert.False(second.IsNew);
+        Assert.Equal(first.Event.ToJson(), second.Event.ToJson());
+        Assert.Equal(1, await CountAsync());
+    }
+
+    [Fact]
+    public async Task Same_idempotency_key_with_a_different_request_is_refused()
+    {
+        var pnr = NewPnr();
+        await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, idempotencyKey: IdempotencyKey.For("key-1", new { pnr, amount = 1 }));
+
+        var error = await Assert.ThrowsAsync<IdempotencyKeyReusedException>(() =>
+            Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, idempotencyKey: IdempotencyKey.For("key-1", new { pnr, amount = 2 })));
+
+        Assert.Equal("key-1", error.Key);
+        Assert.Equal(1, await CountAsync());
+    }
+
+    [Fact]
+    public async Task Same_idempotency_key_for_another_event_type_is_a_separate_event()
+    {
+        var pnr = NewPnr();
+        var key = IdempotencyKey.For("key-1", new { pnr });
+
+        var confirmed = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, idempotencyKey: key);
+        var cancelled = await Outbox().RaiseAsync(
+            new BookingCancelled(Guid.NewGuid(), pnr, 2, "Customer request", DateTimeOffset.UtcNow), Ct, idempotencyKey: key);
+
+        Assert.True(confirmed.IsNew && cancelled.IsNew);
+        Assert.Equal(2, await CountAsync());
+    }
+
+    [Fact]
+    public async Task Parallel_raises_with_one_idempotency_key_save_one_event()
+    {
+        var pnr = NewPnr();
+        var key = IdempotencyKey.For("key-1", new { pnr });
 
         var results = await Task.WhenAll(Enumerable.Range(0, 12)
-            .Select(_ => Task.Run(() => Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct))));
+            .Select(_ => Task.Run(() => Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, idempotencyKey: key))));
 
         Assert.Single(results, r => r.IsNew);
         Assert.Single(results.Select(r => r.Event.Id).Distinct());
         Assert.Equal(1, await CountAsync());
+    }
+
+    [Fact]
+    public async Task Idempotency_key_of_a_rolled_back_raise_can_be_used_again()
+    {
+        var pnr = NewPnr();
+        var key = IdempotencyKey.For("key-1", new { pnr });
+        await using (var connection = await _db.OpenConnectionAsync(Ct))
+        await using (var transaction = await connection.BeginTransactionAsync(Ct))
+        {
+            await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, transaction, idempotencyKey: key);
+            await transaction.RollbackAsync(Ct);
+        }
+
+        var (_, isNew) = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, idempotencyKey: key);
+
+        Assert.True(isNew);
+        Assert.Equal(1, await CountAsync());
+    }
+
+    [Fact]
+    public void Idempotency_request_hash_depends_on_the_request_only()
+    {
+        Assert.Equal(IdempotencyKey.For("a", new { pnr = "ABC123" }).RequestHash, IdempotencyKey.For("b", new { pnr = "ABC123" }).RequestHash);
+        Assert.NotEqual(IdempotencyKey.For("a", new { pnr = "ABC123" }).RequestHash, IdempotencyKey.For("a", new { pnr = "ABC124" }).RequestHash);
+        Assert.Matches("^[0-9a-f]{64}$", IdempotencyKey.For("a", new { pnr = "ABC123" }).RequestHash);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" ")]
+    public void Idempotency_key_must_not_be_blank_or_too_long(string key)
+    {
+        Assert.Throws<ArgumentException>(() => IdempotencyKey.For(key, new { }));
+        Assert.Throws<ArgumentException>(() => IdempotencyKey.For(new string('k', IdempotencyKey.MaxLength + 1), new { }));
     }
 
     [Fact]
@@ -111,7 +187,7 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
         await using var connection = await _db.OpenConnectionAsync(Ct);
         await using var transaction = await connection.BeginTransactionAsync(Ct);
 
-        await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct, transaction);
+        await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, transaction);
         await transaction.RollbackAsync(Ct);
 
         Assert.Equal(0, await CountAsync());
@@ -124,7 +200,7 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
         await using var connection = await _db.OpenConnectionAsync(Ct);
         await using var transaction = await connection.BeginTransactionAsync(Ct);
 
-        await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct, transaction);
+        await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, transaction);
         await transaction.CommitAsync(Ct);
 
         Assert.Equal(1, await CountAsync());
@@ -138,7 +214,7 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
         await using var transaction = await connection.BeginTransactionAsync(Ct);
         await transaction.CommitAsync(Ct);
 
-        await Assert.ThrowsAsync<ArgumentException>(() => Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct, transaction));
+        await Assert.ThrowsAsync<ArgumentException>(() => Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, transaction));
         Assert.Equal(0, await CountAsync());
     }
 
@@ -147,25 +223,25 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
     {
         var pnr = NewPnr();
 
-        await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct, delay: TimeSpan.FromMinutes(5));
+        await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, delay: TimeSpan.FromMinutes(5));
 
         Assert.Equal(1, await CountAsync(
-            "due_at = next_attempt_at AND TIMESTAMPDIFF(SECOND, created_at, due_at) BETWEEN 299 AND 301"));
+            "due_at = next_attempt_at AND EXTRACT(EPOCH FROM due_at - created_at) BETWEEN 299 AND 301"));
     }
 
     [Fact]
     public async Task Negative_delay_is_rejected()
     {
         await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
-            Outbox().RaiseAsync(CloudEventTests.Booking(), "ABC123", Ct, delay: TimeSpan.FromSeconds(-1)));
+            Outbox().RaiseAsync(CloudEventTests.Booking(), Ct, delay: TimeSpan.FromSeconds(-1)));
     }
 
     [Fact]
-    public async Task Raise_fails_with_a_database_error_when_mysql_is_unreachable()
+    public async Task Raise_fails_with_a_database_error_when_postgres_is_unreachable()
     {
-        await using var down = new MySqlDataSource(MySqlFixture.UnreachableConnectionString);
+        await using var down = NpgsqlDataSource.Create(PostgresFixture.UnreachableConnectionString);
 
-        await Assert.ThrowsAsync<MySqlException>(() => Outbox(down).RaiseAsync(CloudEventTests.Booking(), "ABC123", Ct));
+        await Assert.ThrowsAnyAsync<NpgsqlException>(() => Outbox(down).RaiseAsync(CloudEventTests.Booking(), Ct));
     }
 
     // --- Publishing ---
@@ -174,7 +250,7 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
     public async Task Relay_publishes_the_saved_document_to_the_topic_and_marks_it_sent()
     {
         var pnr = NewPnr();
-        var (cloudEvent, _) = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct);
+        var (cloudEvent, _) = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct);
         var body = await _db.ScalarAsync<string>("SELECT body FROM outbox_events WHERE id = @id", ("@id", cloudEvent.Id));
 
         await RunRelayAsync(() => Db.WaitUntilAsync(async () => await CountAsync("sent_at IS NOT NULL") == 1,
@@ -193,7 +269,7 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
                 ? throw new AmazonSimpleNotificationServiceException("SNS is unavailable")
                 : Task.FromResult(new PublishResponse()));
         var pnr = NewPnr();
-        await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct);
+        await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct);
 
         await RunRelayAsync(async () =>
         {
@@ -215,10 +291,10 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
     public async Task Relay_skips_published_rows_and_rows_not_yet_due()
     {
         string sent = NewPnr(), notDue = NewPnr();
-        await Outbox().RaiseAsync(CloudEventTests.Booking(sent), sent, Ct);
-        await Outbox().RaiseAsync(CloudEventTests.Booking(notDue), notDue, Ct);
-        await _db.ExecuteAsync("UPDATE outbox_events SET sent_at = UTC_TIMESTAMP(6) WHERE body LIKE @p", ("@p", $"%{sent}%"));
-        await _db.ExecuteAsync("UPDATE outbox_events SET next_attempt_at = UTC_TIMESTAMP(6) + INTERVAL 1 HOUR WHERE body LIKE @p", ("@p", $"%{notDue}%"));
+        await Outbox().RaiseAsync(CloudEventTests.Booking(sent), Ct);
+        await Outbox().RaiseAsync(CloudEventTests.Booking(notDue), Ct);
+        await _db.ExecuteAsync("UPDATE outbox_events SET sent_at = now() WHERE body LIKE @p", ("@p", $"%{sent}%"));
+        await _db.ExecuteAsync("UPDATE outbox_events SET next_attempt_at = now() + interval '1 hour' WHERE body LIKE @p", ("@p", $"%{notDue}%"));
 
         await RunRelayAsync(() => Task.Delay(TimeSpan.FromSeconds(1), Ct));
 
@@ -229,8 +305,8 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
     public async Task Delayed_event_is_published_when_due_and_not_before()
     {
         string later = NewPnr(), soon = NewPnr();
-        await Outbox().RaiseAsync(CloudEventTests.Booking(later), later, Ct, delay: TimeSpan.FromHours(1));
-        var (soonEvent, _) = await Outbox().RaiseAsync(CloudEventTests.Booking(soon), soon, Ct, delay: TimeSpan.FromSeconds(2));
+        await Outbox().RaiseAsync(CloudEventTests.Booking(later), Ct, delay: TimeSpan.FromHours(1));
+        var (soonEvent, _) = await Outbox().RaiseAsync(CloudEventTests.Booking(soon), Ct, delay: TimeSpan.FromSeconds(2));
         var started = DateTime.UtcNow;
 
         await RunRelayAsync(async () =>
@@ -251,10 +327,10 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
     public async Task Relay_deletes_published_rows_older_than_the_retention_only()
     {
         string old = NewPnr(), recent = NewPnr();
-        await Outbox().RaiseAsync(CloudEventTests.Booking(old), old, Ct);
-        await Outbox().RaiseAsync(CloudEventTests.Booking(recent), recent, Ct);
-        await _db.ExecuteAsync("UPDATE outbox_events SET sent_at = UTC_TIMESTAMP(6) - INTERVAL 8 DAY WHERE body LIKE @p", ("@p", $"%{old}%"));
-        await _db.ExecuteAsync("UPDATE outbox_events SET sent_at = UTC_TIMESTAMP(6) - INTERVAL 6 DAY WHERE body LIKE @p", ("@p", $"%{recent}%"));
+        await Outbox().RaiseAsync(CloudEventTests.Booking(old), Ct);
+        await Outbox().RaiseAsync(CloudEventTests.Booking(recent), Ct);
+        await _db.ExecuteAsync("UPDATE outbox_events SET sent_at = now() - interval '8 days' WHERE body LIKE @p", ("@p", $"%{old}%"));
+        await _db.ExecuteAsync("UPDATE outbox_events SET sent_at = now() - interval '6 days' WHERE body LIKE @p", ("@p", $"%{recent}%"));
 
         await RunRelayAsync(() => Db.WaitUntilAsync(async () => await CountAsync() == 1,
             TimeSpan.FromSeconds(10), "the old row is deleted"));

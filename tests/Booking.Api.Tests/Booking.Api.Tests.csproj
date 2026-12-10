@@ -9,7 +9,7 @@
     <PackageReference Include="Microsoft.AspNetCore.Mvc.Testing" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="NSubstitute" />
-    <PackageReference Include="Testcontainers.MySql" />
+    <PackageReference Include="Testcontainers.PostgreSql" />
     <PackageReference Include="xunit.runner.visualstudio" />
     <PackageReference Include="xunit.v3" />
   </ItemGroup>
@@ -19,8 +19,8 @@
   </ItemGroup>
 
   <ItemGroup>
-    <!-- The same throwaway MySQL container setup as the Messaging tests. -->
-    <Compile Include="..\Messaging.Tests\MySqlFixture.cs" Link="MySqlFixture.cs" />
+    <!-- The same throwaway PostgreSQL container setup as the Messaging tests. -->
+    <Compile Include="..\Messaging.Tests\PostgresFixture.cs" Link="PostgresFixture.cs" />
   </ItemGroup>
 
   <ItemGroup>

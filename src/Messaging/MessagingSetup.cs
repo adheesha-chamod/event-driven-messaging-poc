@@ -10,7 +10,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using MySqlConnector;
+using Npgsql;
 
 namespace Messaging;
 
@@ -18,7 +18,7 @@ public static class MessagingSetup
 {
     /// <summary>
     /// Registers SNS and SQS clients for real AWS, or for the local AWS Emulator
-    /// when "Aws:ServiceUrl" is set, and the service's own MySQL database.
+    /// when "Aws:ServiceUrl" is set, and the service's own PostgreSQL database.
     /// </summary>
     public static IHostApplicationBuilder AddMessaging(this IHostApplicationBuilder builder, string connectionStringName)
     {
@@ -31,7 +31,7 @@ public static class MessagingSetup
         builder.Services.AddSingleton(options);
         builder.Services.AddSingleton(clients.CreateSns());
         builder.Services.AddSingleton(clients.CreateSqs());
-        builder.Services.AddMySqlDataSource(connectionString);
+        builder.Services.AddNpgsqlDataSource(connectionString);
         builder.Services.TryAddSingleton(TimeProvider.System);
         builder.Services.AddSingleton<LocalAwsProvisioner>();
         return builder;
@@ -102,10 +102,12 @@ public static class MessagingSetup
         }
 
         builder.Services.TryAddSingleton<ProcessedEvents>();
+        builder.Services.TryAddSingleton<EntityVersions>();
         builder.Services.AddSingleton(new EventSubscription(queue, options, routes.Values
             .GroupBy(r => r.Topic)
             .ToDictionary(g => g.Key, g => (IReadOnlyList<string>)g.Select(r => r.EventType).ToArray())));
         builder.Services.AddSingleton(new SchemaScript("processed_events.sql"));
+        builder.Services.AddSingleton(new SchemaScript("entity_versions.sql"));
         builder.Services.AddSingleton<IHostedService>(sp =>
             ActivatorUtilities.CreateInstance<EventConsumer>(sp, queue, routes, options));
         return builder;
@@ -124,11 +126,11 @@ public static class MessagingSetup
 
         if (services.GetRequiredService<IHostEnvironment>().IsDevelopment())
         {
-            var dataSource = services.GetRequiredService<MySqlDataSource>();
+            var dataSource = services.GetRequiredService<NpgsqlDataSource>();
             foreach (var script in services.GetServices<SchemaScript>().Select(s => s.Name).Distinct())
             {
                 await using var connection = await dataSource.OpenConnectionAsync(ct);
-                await using var command = new MySqlCommand(SchemaScript.Read(script), connection);
+                await using var command = new NpgsqlCommand(SchemaScript.Read(script), connection);
                 await command.ExecuteNonQueryAsync(ct);
                 logger.LogInformation("Applied {Script}", script);
             }
@@ -154,6 +156,9 @@ public static class MessagingSchema
 
     /// <summary>The handled-event table, for services that consume events.</summary>
     public static string ProcessedEvents => SchemaScript.Read("processed_events.sql");
+
+    /// <summary>The newest handled version per entity, for consumers (see <see cref="Consumers.EntityVersions"/>).</summary>
+    public static string EntityVersions => SchemaScript.Read("entity_versions.sql");
 }
 
 /// <summary>A SQL script (in Messaging/Sql) that creates tables this service needs.</summary>

@@ -1,24 +1,45 @@
 @host = http://localhost:5000
 @pnr = ABC123
 
+# Every POST needs an Idempotency-Key header. {{$uuid}} sends a new key each
+# time (a new request); a fixed key is what a client resends when it retries.
+
 ### Confirm a booking: raises BookingConfirmed (202, published in the background)
 POST {{host}}/v1/bookings/{{pnr}}/confirmation
 Content-Type: application/json
+Idempotency-Key: {{$uuid}}
 
 {
   "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "bookingVersion": 1,
   "totalAmount": 125.500,
   "currency": "USD",
   "passengerCount": 2
 }
 
-### Same PNR again: same event ID, "isNew": false, nothing new published
+### Retry with a fixed key: run it twice; the second time returns the same
+### event ID with "isNew": false and publishes nothing new
 POST {{host}}/v1/bookings/{{pnr}}/confirmation
 Content-Type: application/json
+Idempotency-Key: confirm-abc123-v1
 
 {
   "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "bookingVersion": 1,
   "totalAmount": 125.500,
+  "currency": "USD",
+  "passengerCount": 2
+}
+
+### Same key with a different request (amount changed): 422
+POST {{host}}/v1/bookings/{{pnr}}/confirmation
+Content-Type: application/json
+Idempotency-Key: confirm-abc123-v1
+
+{
+  "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "bookingVersion": 1,
+  "totalAmount": 99.000,
   "currency": "USD",
   "passengerCount": 2
 }
@@ -28,9 +49,11 @@ Content-Type: application/json
 ### 4, 8, 16 and 32 seconds, then the message goes to reporting-booking-events-dlq.
 POST {{host}}/v1/bookings/FAIL01/confirmation
 Content-Type: application/json
+Idempotency-Key: {{$uuid}}
 
 {
   "bookingId": "5c3a9e71-2d48-4b6f-8e0a-7f1b2c3d4e5f",
+  "bookingVersion": 1,
   "totalAmount": 80.000,
   "currency": "USD",
   "passengerCount": 1
@@ -39,27 +62,59 @@ Content-Type: application/json
 ### Invalid request: 400
 POST {{host}}/v1/bookings/bad!/confirmation
 Content-Type: application/json
+Idempotency-Key: {{$uuid}}
 
 {
   "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "bookingVersion": 0,
   "totalAmount": 0,
   "currency": "X",
   "passengerCount": 0
 }
 
-### Cancel a booking: raises BookingCancelled (both workers, same queues)
-POST {{host}}/v1/bookings/{{pnr}}/cancellation
+### No Idempotency-Key: 400
+POST {{host}}/v1/bookings/{{pnr}}/confirmation
 Content-Type: application/json
 
 {
   "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "bookingVersion": 1,
+  "totalAmount": 125.500,
+  "currency": "USD",
+  "passengerCount": 2
+}
+
+### Cancel a booking: raises BookingCancelled (both workers, same queues).
+### Version 2 is newer than the confirmation, so Notifications sends the notice.
+POST {{host}}/v1/bookings/{{pnr}}/cancellation
+Content-Type: application/json
+Idempotency-Key: {{$uuid}}
+
+{
+  "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "bookingVersion": 2,
   "reason": "Customer request"
+}
+
+### Out-of-order demo: a confirmation with an older version (1) after the
+### cancellation (2). Reporting records it; Notifications skips it as stale.
+POST {{host}}/v1/bookings/{{pnr}}/confirmation
+Content-Type: application/json
+Idempotency-Key: {{$uuid}}
+
+{
+  "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "bookingVersion": 1,
+  "totalAmount": 125.500,
+  "currency": "USD",
+  "passengerCount": 2
 }
 
 ### Schedule a payment status check: published after Payments:StatusCheckDelay
 ### (20 s in Development) and handled by the booking API itself
 POST {{host}}/v1/payments/PAY-1001/status-check
 Content-Type: application/json
+Idempotency-Key: {{$uuid}}
 
 {
   "pnr": "{{pnr}}"
@@ -69,6 +124,7 @@ Content-Type: application/json
 ### is retried after 5, 10 and 20 seconds, then goes to booking-payment-status-checks-dlq
 POST {{host}}/v1/payments/UNK-0001/status-check
 Content-Type: application/json
+Idempotency-Key: {{$uuid}}
 
 {
   "pnr": "{{pnr}}"

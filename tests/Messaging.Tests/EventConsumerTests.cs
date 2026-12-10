@@ -7,32 +7,32 @@ using Messaging.CloudEvents;
 using Messaging.Consumers;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
-using MySqlConnector;
+using Npgsql;
 using NSubstitute;
 
 namespace Messaging.Tests;
 
-public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
+public sealed class EventConsumerTests(PostgresFixture postgres) : IAsyncLifetime
 {
     private static readonly TimeSpan Wait = TimeSpan.FromSeconds(15);
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
     private readonly FakeQueue _queue = new();
     private readonly HandlerScript _handler = new();
-    private MySqlDataSource _db = null!;
+    private NpgsqlDataSource _db = null!;
 
-    public async ValueTask InitializeAsync() => _db = await mySql.CreateDatabaseAsync("processed_events.sql");
+    public async ValueTask InitializeAsync() => _db = await postgres.CreateDatabaseAsync("processed_events.sql", "entity_versions.sql");
 
     public ValueTask DisposeAsync() => _db.DisposeAsync();
 
     private static string Event(string pnr = "ABC123") =>
-        CloudEvent.Create(CloudEventTests.Booking(pnr), pnr + Guid.NewGuid(), "test", DateTimeOffset.UtcNow).ToJson();
+        CloudEvent.Create(CloudEventTests.Booking(pnr), "test", DateTimeOffset.UtcNow).ToJson();
 
     private static string Cancellation(string pnr = "ABC123") =>
-        CloudEvent.Create(new BookingCancelled(Guid.NewGuid(), pnr, "Customer request", DateTimeOffset.UtcNow),
-            pnr + Guid.NewGuid(), "test", DateTimeOffset.UtcNow).ToJson();
+        CloudEvent.Create(new BookingCancelled(Guid.NewGuid(), pnr, 2, "Customer request", DateTimeOffset.UtcNow),
+            "test", DateTimeOffset.UtcNow).ToJson();
 
     /// <summary>A consumer of one queue that carries two event types, each with its own handler.</summary>
-    private EventConsumer Consumer(MySqlDataSource db, ConsumerOptions? options = null)
+    private EventConsumer Consumer(NpgsqlDataSource db, ConsumerOptions? options = null)
     {
         var services = new ServiceCollection().AddSingleton(_handler)
             .AddScoped<TestHandler>().AddScoped<CancelledHandler>().BuildServiceProvider();
@@ -41,11 +41,11 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
             .Handle<BookingCancelled, CancelledHandler>("booking-events")
             .Routes;
         return new EventConsumer("test-queue", routes, options ?? new ConsumerOptions(), _queue.Sqs,
-            new ProcessedEvents(db), services.GetRequiredService<IServiceScopeFactory>(), NullLogger<EventConsumer>.Instance);
+            new ProcessedEvents(db), new EntityVersions(db), services.GetRequiredService<IServiceScopeFactory>(), NullLogger<EventConsumer>.Instance);
     }
 
     /// <summary>Runs a consumer until the message is deleted or given a new visibility.</summary>
-    private async Task<Outcome> DeliverAsync(string body, int delivery = 1, MySqlDataSource? db = null, ConsumerOptions? options = null)
+    private async Task<Outcome> DeliverAsync(string body, int delivery = 1, NpgsqlDataSource? db = null, ConsumerOptions? options = null)
     {
         var consumer = Consumer(db ?? _db, options);
 
@@ -84,7 +84,7 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
         var (message, context) = Assert.Single(_handler.CancelledCalls);
         Assert.Equal(("CANC01", "booking.cancelled.v1"), (message.Pnr, context.EventType));
         Assert.Equal(["booking.cancelled.v1", "booking.confirmed.v1"],
-            (await _db.ScalarAsync<string>("SELECT GROUP_CONCAT(event_type ORDER BY event_type) FROM processed_events"))!.Split(','));
+            (await _db.ScalarAsync<string>("SELECT string_agg(event_type, ',' ORDER BY event_type) FROM processed_events"))!.Split(','));
     }
 
     [Theory]
@@ -235,7 +235,7 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
     [Fact]
     public async Task Unreachable_database_puts_the_message_back_without_using_up_its_last_retry()
     {
-        await using var down = new MySqlDataSource(MySqlFixture.UnreachableConnectionString);
+        await using var down = NpgsqlDataSource.Create(PostgresFixture.UnreachableConnectionString);
 
         // On its last delivery a failing message would get no delay (dead-letter);
         // an outage instead gives it the short pause delay.
@@ -248,7 +248,7 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
     [Fact]
     public async Task Consumer_stops_receiving_while_its_database_is_down()
     {
-        await using var down = new MySqlDataSource(MySqlFixture.UnreachableConnectionString);
+        await using var down = NpgsqlDataSource.Create(PostgresFixture.UnreachableConnectionString);
         await DeliverAsync(Event(), db: down);
         var receivesAfterOutage = _queue.Receives;
 

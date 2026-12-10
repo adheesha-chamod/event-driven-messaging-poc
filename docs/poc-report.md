@@ -8,6 +8,10 @@
 | **Reviewers** | _(names)_ |
 | **Code** | This repository ([README](../README.md) explains how to run it) |
 
+> **Database note (branch `postgres-db`).** Sections 1–12 record the evaluation
+> on MySQL, kept as it was run. On this branch the code runs on PostgreSQL 18;
+> section 6.6 covers that change and its test results.
+
 ---
 
 ## 1. Executive summary
@@ -395,6 +399,70 @@ are not included. None of them is needed for the event bus. If Wolverine is
 reconsidered later: report W1 and W4 with reproductions, find the cause of W4,
 and re-test a newer version against scenarios 3, 5, 6, 7 and 11 first.
 
+### 6.6 PostgreSQL instead of MySQL (tested 10 December 2026)
+
+The database decision has since changed to PostgreSQL, which removes the driver mismatch behind W4
+(section 6.4). Before trying Wolverine again, the POC's own library was moved
+to PostgreSQL and tested, so a Wolverine trial would start from a working
+baseline.
+
+**Versions chosen** (checked against official sources on 10 December 2026)
+
+| Part | Version | Why |
+|---|---|---|
+| PostgreSQL | **18** (`postgres:18-alpine`, 18.7) | PostgreSQL has no LTS releases; each major version is supported for five years, 18 until November 2030.<sup>[[30]](#appendix-c-sources)</sup> Version 19 was released on 19 November 2026, but Aurora PostgreSQL's newest major is 18 (18.3 and later), so 18 keeps local, tests and production the same.<sup>[[31]](#appendix-c-sources)</sup> |
+| Npgsql (driver) | 10.0.4 | Targets .NET 10; supports every PostgreSQL version still in support.<sup>[[32]](#appendix-c-sources)</sup> |
+| Npgsql EF Core provider | 10.0.4 | Built for EF Core 10. Version 11.0.0 needs EF Core 11, so it does not fit the target stack.<sup>[[33]](#appendix-c-sources)</sup> |
+| Wolverine's PostgreSQL support | `WolverineFx.Postgresql` 6.68.1 | Uses Npgsql 9.0.4 or later (through `Weasel.Postgresql` 9.51.2), so it resolves to the same Npgsql 10.0.4 as EF Core: **one driver**. Not tested yet. |
+
+**What changed in the code.** Only the database layer: the driver
+(MySqlConnector to Npgsql), the table scripts (`timestamptz`, `text`, partial
+indexes), and SQL syntax (`INSERT IGNORE` to `ON CONFLICT DO NOTHING`,
+`UTC_TIMESTAMP(6)` to `clock_timestamp()`, and `DELETE ... LIMIT` to a
+sub-select). `FOR UPDATE SKIP LOCKED` works the same. The services, events,
+AWS setup and retry rules did not change. One check was made driver-neutral:
+Npgsql reports a finished transaction differently from MySqlConnector, and
+the outbox now rejects it the same way for both.
+
+**Results**
+
+- **Automated tests:** 136 of 136 pass against PostgreSQL 18, including the
+  outbox inside an EF Core 10 transaction with the Npgsql provider (commit,
+  rollback, and the row unseen before commit).
+- **Live scenarios:** all pass. Confirm and repeat; cancel on the shared
+  queues; delayed check published 22 s after the request (due after 20 s);
+  36 parallel requests for 3 bookings (all 202, one event per booking); both
+  failure demos to their DLQs with their own retry timing, then replayed;
+  the reporting database unreachable for about 75 s (consumer paused, DLQ
+  empty, all 3 events handled after recovery); the whole database down (503
+  in 0.04 s, nothing saved); and a delayed check waiting across an API restart.
+
+**For production on Aurora PostgreSQL:** pick 18 as the engine major and move
+to 19 when Aurora offers it; the code uses only standard PostgreSQL features.
+Size connection pools for several service instances (each instance opens its
+own pool; consider RDS Proxy if instance counts grow).
+
+**Event IDs and ordering (also on this branch).** Two gaps found when
+checking the design against the requirements were fixed before the Wolverine
+step:
+
+- **Every event has its own ID** (a UUIDv7). The deterministic ID of section 8
+  (type + booking) would have dropped real repeats: a second change, a second
+  payment or refund, or a passenger cancelled after a flight change for the
+  same booking. Retries are now recognised by the client's `Idempotency-Key`
+  header (IETF draft "The Idempotency-Key HTTP Header Field"<sup>[[34]](#appendix-c-sources)</sup>),
+  which every POST requires. It is stored with the outbox row in the same
+  insert, so parallel retries still give one event. A key reused for a
+  different request gets 422, which also closes L4.
+- **A per-booking version in each booking event** (`bookingVersion`), as G1
+  suggests. A consumer that acts on the latest state skips anything older
+  than what it has handled (one small table and one SQL statement in the
+  library); a consumer that needs every event, such as reporting, ignores it.
+  No FIFO queues are needed.
+
+**Next:** repeat the Wolverine trial on this baseline (section 6.4 lists the
+work-arounds W1, W2, W3 and W5 still need).
+
 ---
 
 ## 7. Alternatives considered
@@ -654,3 +722,8 @@ comes from running this POC.
 27. AWS, "Amazon MSK pricing" (US East example prices): <https://aws.amazon.com/msk/pricing/>
 28. AWS, "Amazon SQS pricing" (free tier, 64 KB request size, batches): <https://aws.amazon.com/sqs/pricing/>
 29. AWS, "Amazon SQS short and long polling": <https://docs.aws.amazon.com/AWSSimpleQueueService/latest/SQSDeveloperGuide/sqs-short-and-long-polling.html>
+30. PostgreSQL, "Versioning policy": <https://www.postgresql.org/support/versioning/>
+31. AWS, "Release calendars for Aurora PostgreSQL": <https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html>
+32. Npgsql, "Compatibility notes": <https://www.npgsql.org/doc/compatibility.html>
+33. NuGet, Npgsql.EntityFrameworkCore.PostgreSQL (versions and dependencies): <https://www.nuget.org/packages/Npgsql.EntityFrameworkCore.PostgreSQL>
+34. IETF, "The Idempotency-Key HTTP Header Field" (Internet-Draft): <https://datatracker.ietf.org/doc/draft-ietf-httpapi-idempotency-key-header/>

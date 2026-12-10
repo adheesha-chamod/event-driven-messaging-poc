@@ -10,38 +10,33 @@ public sealed class CloudEventTests
     private static readonly DateTimeOffset Now = new(2026, 12, 9, 10, 30, 0, TimeSpan.Zero);
 
     internal static BookingConfirmed Booking(string pnr = "ABC123") =>
-        new(Guid.Parse("0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90"), pnr, 125.5m, "USD", 2, Now);
+        new(Guid.Parse("0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90"), pnr, 1, 125.5m, "USD", 2, Now);
 
     [Fact]
-    public void Id_is_the_rfc_uuid_v5_of_type_and_key()
+    public void Id_is_a_uuid_v7_carrying_the_event_time()
     {
-        // Expected values computed independently with Python's uuid.uuid5.
-        Assert.Equal("1b0f2eaa-2260-5a75-96e6-b4716078843c", CloudEvent.Create(Booking("ABC123"), "ABC123", "test", Now).Id);
-        Assert.Equal("927230da-fb2a-5f47-ba78-6d4564db4330", CloudEvent.Create(Booking("XYZ789"), "XYZ789", "test", Now).Id);
+        var id = Guid.Parse(CloudEvent.Create(Booking(), "test", Now).Id);
+
+        Assert.Equal(7, id.Version);
+        // A UUIDv7 starts with the Unix time in milliseconds (RFC 9562).
+        var bytes = id.ToByteArray(bigEndian: true);
+        var milliseconds = bytes[..6].Aggregate(0L, (value, b) => (value << 8) | b);
+        Assert.Equal(Now.ToUnixTimeMilliseconds(), milliseconds);
     }
 
     [Fact]
-    public void Same_key_gives_same_id_whatever_the_data_or_time()
+    public void Every_event_gets_its_own_id_even_with_the_same_data()
     {
-        var first = CloudEvent.Create(Booking(), "ABC123", "test", Now);
-        var second = CloudEvent.Create(Booking() with { TotalAmount = 1m }, "ABC123", "other", Now.AddHours(1));
+        var ids = Enumerable.Range(0, 100).Select(_ => CloudEvent.Create(Booking(), "test", Now).Id).ToHashSet();
 
-        Assert.Equal(first.Id, second.Id);
-    }
-
-    [Fact]
-    public void Different_keys_give_different_ids()
-    {
-        Assert.NotEqual(
-            CloudEvent.Create(Booking(), "ABC123", "test", Now).Id,
-            CloudEvent.Create(Booking(), "ABC124", "test", Now).Id);
+        Assert.Equal(100, ids.Count);
     }
 
     [Fact]
     public void Type_comes_from_the_event_type_attribute()
     {
         Assert.Equal("booking.confirmed.v1", CloudEvent.TypeOf(typeof(BookingConfirmed)));
-        Assert.Equal("booking.confirmed.v1", CloudEvent.Create(Booking(), "ABC123", "test", Now).Type);
+        Assert.Equal("booking.confirmed.v1", CloudEvent.Create(Booking(), "test", Now).Type);
     }
 
     [Fact]
@@ -54,22 +49,23 @@ public sealed class CloudEventTests
     [Fact]
     public void Json_has_every_cloudevents_attribute_and_camel_case_data()
     {
-        var json = JsonNode.Parse(CloudEvent.Create(Booking(), "ABC123", "booking-api", Now).ToJson())!;
+        var json = JsonNode.Parse(CloudEvent.Create(Booking(), "booking-api", Now).ToJson())!;
 
         Assert.Equal("1.0", (string?)json["specversion"]);
-        Assert.Equal("1b0f2eaa-2260-5a75-96e6-b4716078843c", (string?)json["id"]);
+        Assert.True(Guid.TryParse((string?)json["id"], out _));
         Assert.Equal("booking.confirmed.v1", (string?)json["type"]);
         Assert.Equal("booking-api", (string?)json["source"]);
         Assert.Equal(Now, DateTimeOffset.Parse((string)json["time"]!));
         Assert.Equal("application/json", (string?)json["datacontenttype"]);
         Assert.Equal("ABC123", (string?)json["data"]!["pnr"]);
+        Assert.Equal(1, (long)json["data"]!["bookingVersion"]!);
         Assert.Equal(125.5m, (decimal)json["data"]!["totalAmount"]!);
     }
 
     [Fact]
     public void Round_trip_keeps_every_field()
     {
-        var original = CloudEvent.Create(Booking(), "ABC123", "booking-api", Now);
+        var original = CloudEvent.Create(Booking(), "booking-api", Now);
 
         var parsed = CloudEvent.Parse(original.ToJson());
 
@@ -80,7 +76,7 @@ public sealed class CloudEventTests
     [Fact]
     public void Non_ascii_text_survives_the_round_trip()
     {
-        var parsed = CloudEvent.Parse(CloudEvent.Create(Booking() with { Currency = "ر.ع" }, "ABC123", "test", Now).ToJson());
+        var parsed = CloudEvent.Parse(CloudEvent.Create(Booking() with { Currency = "ر.ع" }, "test", Now).ToJson());
 
         Assert.Equal("ر.ع", parsed.ReadData<BookingConfirmed>().Currency);
     }
@@ -197,7 +193,7 @@ public sealed class CloudEventTests
     }
 
     private static JsonObject Valid() =>
-        JsonNode.Parse(CloudEvent.Create(Booking(), "ABC123", "test", Now).ToJson())!.AsObject();
+        JsonNode.Parse(CloudEvent.Create(Booking(), "test", Now).ToJson())!.AsObject();
 
     private sealed record UntypedEvent(string Name);
 }

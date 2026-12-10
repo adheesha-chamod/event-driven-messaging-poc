@@ -2,7 +2,7 @@ using System.Data.Common;
 using Messaging.CloudEvents;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using MySqlConnector;
+using Npgsql;
 
 namespace Messaging.Outbox;
 
@@ -13,7 +13,7 @@ namespace Messaging.Outbox;
 /// never loses the event.
 /// </summary>
 public sealed class EventOutbox(
-    MySqlDataSource dataSource,
+    NpgsqlDataSource dataSource,
     EventRoutes routes,
     OutboxSignal signal,
     TimeProvider clock,
@@ -21,14 +21,17 @@ public sealed class EventOutbox(
     ILogger<EventOutbox> logger)
 {
     /// <summary>
-    /// Saves the event for publishing. <paramref name="key"/> is its business key
-    /// (such as the PNR): the same event raised again with the same key gets the
-    /// same ID and is saved once, so a retried request publishes nothing new.
+    /// Saves the event for publishing, with a new event ID. Every call raises a
+    /// new event unless it carries an <paramref name="idempotencyKey"/>: the
+    /// same key again (for the same event type) returns the event saved the
+    /// first time and saves nothing new, so a retried request publishes nothing
+    /// twice. The key is kept as long as the outbox row, at least
+    /// <see cref="Topology.OutboxRetention"/> after publishing.
     /// </summary>
     /// <param name="transaction">
     /// The caller's transaction, when the event belongs with a business change
-    /// in the same database: both are then saved, or neither is. Any MySQL
-    /// driver's transaction works, including EF Core's
+    /// in the same database: both are then saved, or neither is. Any Npgsql
+    /// transaction works, including EF Core's
     /// (<c>dbContext.Database.CurrentTransaction.GetDbTransaction()</c>).
     /// </param>
     /// <param name="delay">
@@ -36,13 +39,14 @@ public sealed class EventOutbox(
     /// check a few minutes after the payment starts. The wait is kept in the
     /// database, so it survives restarts and has no upper limit.
     /// </param>
-    /// <returns>The event, and whether it was new (false for a repeat).</returns>
+    /// <returns>The event, and whether it was new (false for a repeated key).</returns>
+    /// <exception cref="IdempotencyKeyReusedException">The key was used before with a different request.</exception>
     public async Task<(CloudEvent Event, bool IsNew)> RaiseAsync<TEvent>(
         TEvent data,
-        string key,
         CancellationToken ct,
         DbTransaction? transaction = null,
-        TimeSpan? delay = null)
+        TimeSpan? delay = null,
+        IdempotencyKey? idempotencyKey = null)
         where TEvent : notnull
     {
         if (delay < TimeSpan.Zero)
@@ -58,53 +62,112 @@ public sealed class EventOutbox(
 
         var now = clock.GetUtcNow();
         var dueAt = now + (delay ?? TimeSpan.Zero);
-        var cloudEvent = CloudEvent.Create(data, key, environment.ApplicationName, now);
+        var cloudEvent = CloudEvent.Create(data, environment.ApplicationName, now);
 
         // Built from the caller's own connection, so the insert joins its
         // transaction whichever ADO.NET driver it uses.
         await using var ownConnection = transaction is null ? await dataSource.OpenConnectionAsync(ct) : null;
-        await using var command = (transaction?.Connection ?? ownConnection!).CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText =
-            """
-            INSERT IGNORE INTO outbox_events (id, type, topic, body, created_at, due_at, next_attempt_at)
-            VALUES (@id, @type, @topic, @body, @now, @due, @due)
-            """;
-        AddParameter(command, "@id", cloudEvent.Id);
-        AddParameter(command, "@type", cloudEvent.Type);
-        AddParameter(command, "@topic", routes.TopicFor(typeof(TEvent)));
-        AddParameter(command, "@body", cloudEvent.ToJson());
-        AddParameter(command, "@now", now.UtcDateTime);
-        AddParameter(command, "@due", dueAt.UtcDateTime);
+        var connection = transaction?.Connection ?? ownConnection!;
 
-        var isNew = await command.ExecuteNonQueryAsync(ct) == 1;
-
-        if (isNew)
+        // The insert finds nothing to do only when the key was saved before. In
+        // the rare case that row is deleted (retention) before it is read, the
+        // insert is tried once more.
+        for (var attempt = 1; ; attempt++)
         {
-            logger.LogInformation("Saved event {EventId} ({EventType}) for publishing at {DueAt}",
-                cloudEvent.Id, cloudEvent.Type, dueAt);
-            if (transaction is null && dueAt <= now)
+            await using (var insert = CreateCommand(connection, transaction,
+                             """
+                             INSERT INTO outbox_events
+                                 (id, type, topic, body, created_at, due_at, next_attempt_at, idempotency_key, request_hash)
+                             VALUES (@id, @type, @topic, @body, @now, @due, @due, @key, @hash)
+                             ON CONFLICT DO NOTHING
+                             """))
             {
-                // Publish now rather than at the relay's next poll. Inside a caller's
-                // transaction the row is not visible until it commits, and a delayed
-                // event is not due yet; the poll picks both up later.
-                signal.Notify();
+                AddParameter(insert, "@id", cloudEvent.Id);
+                AddParameter(insert, "@type", cloudEvent.Type);
+                AddParameter(insert, "@topic", routes.TopicFor(typeof(TEvent)));
+                AddParameter(insert, "@body", cloudEvent.ToJson());
+                AddParameter(insert, "@now", now.UtcDateTime);
+                AddParameter(insert, "@due", dueAt.UtcDateTime);
+                AddParameter(insert, "@key", idempotencyKey?.Key);
+                AddParameter(insert, "@hash", idempotencyKey?.RequestHash);
+
+                if (await insert.ExecuteNonQueryAsync(ct) == 1)
+                {
+                    logger.LogInformation("Saved event {EventId} ({EventType}) for publishing at {DueAt}",
+                        cloudEvent.Id, cloudEvent.Type, dueAt);
+                    if (transaction is null && dueAt <= now)
+                    {
+                        // Publish now rather than at the relay's next poll. Inside a caller's
+                        // transaction the row is not visible until it commits, and a delayed
+                        // event is not due yet; the poll picks both up later.
+                        signal.Notify();
+                    }
+
+                    return (cloudEvent, true);
+                }
+            }
+
+            if (idempotencyKey is null)
+            {
+                // Only a key can conflict: event IDs are new UUIDs.
+                throw new InvalidOperationException($"Event {cloudEvent.Id} was not saved.");
+            }
+
+            await using var select = CreateCommand(connection, transaction,
+                "SELECT body, request_hash FROM outbox_events WHERE type = @type AND idempotency_key = @key");
+            AddParameter(select, "@type", cloudEvent.Type);
+            AddParameter(select, "@key", idempotencyKey.Key);
+            await using var reader = await select.ExecuteReaderAsync(ct);
+            if (await reader.ReadAsync(ct))
+            {
+                if (reader.GetString(1) != idempotencyKey.RequestHash)
+                {
+                    throw new IdempotencyKeyReusedException(idempotencyKey.Key, cloudEvent.Type);
+                }
+
+                var saved = CloudEvent.Parse(reader.GetString(0));
+                logger.LogInformation("Event {EventId} ({EventType}) was already saved for this idempotency key; nothing new to publish",
+                    saved.Id, saved.Type);
+                return (saved, false);
+            }
+
+            if (attempt == 2)
+            {
+                throw new InvalidOperationException(
+                    $"The {cloudEvent.Type} event for idempotency key '{idempotencyKey.Key}' could not be saved or read.");
             }
         }
-        else
-        {
-            logger.LogInformation("Event {EventId} ({EventType}) was already saved; nothing new to publish",
-                cloudEvent.Id, cloudEvent.Type);
-        }
-
-        return (cloudEvent, isNew);
     }
 
-    private static void AddParameter(DbCommand command, string name, object value)
+    private static DbCommand CreateCommand(DbConnection connection, DbTransaction? transaction, string sql)
+    {
+        var command = connection.CreateCommand();
+        try
+        {
+            command.Transaction = transaction;
+        }
+        catch (InvalidOperationException e)
+        {
+            command.Dispose();
+            // Some drivers (Npgsql) keep the connection on a finished transaction
+            // and reject it only here.
+            throw new ArgumentException("The transaction is already committed or rolled back.", nameof(transaction), e);
+        }
+
+        command.CommandText = sql;
+        return command;
+    }
+
+    private static void AddParameter(DbCommand command, string name, object? value)
     {
         var parameter = command.CreateParameter();
         parameter.ParameterName = name;
-        parameter.Value = value;
+        parameter.Value = value ?? DBNull.Value;
+        if (value is null)
+        {
+            parameter.DbType = System.Data.DbType.String;
+        }
+
         command.Parameters.Add(parameter);
     }
 }

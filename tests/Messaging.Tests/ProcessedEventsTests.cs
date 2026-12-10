@@ -1,18 +1,18 @@
 using Messaging.Consumers;
-using MySqlConnector;
+using Npgsql;
 
 namespace Messaging.Tests;
 
-public sealed class ProcessedEventsTests(MySqlFixture mySql) : IAsyncLifetime
+public sealed class ProcessedEventsTests(PostgresFixture postgres) : IAsyncLifetime
 {
     private static readonly TimeSpan Lease = TimeSpan.FromSeconds(30);
     private static CancellationToken Ct => TestContext.Current.CancellationToken;
-    private MySqlDataSource _db = null!;
+    private NpgsqlDataSource _db = null!;
     private ProcessedEvents _events = null!;
 
     public async ValueTask InitializeAsync()
     {
-        _db = await mySql.CreateDatabaseAsync("processed_events.sql");
+        _db = await postgres.CreateDatabaseAsync("processed_events.sql");
         _events = new ProcessedEvents(_db);
     }
 
@@ -101,7 +101,7 @@ public sealed class ProcessedEventsTests(MySqlFixture mySql) : IAsyncLifetime
 
         await _events.ClaimAsync(handling, "booking.confirmed.v1", Lease, Ct);
         await _db.ExecuteAsync(
-            "UPDATE processed_events SET processed_at = UTC_TIMESTAMP(6) - INTERVAL 16 DAY, created_at = UTC_TIMESTAMP(6) - INTERVAL 16 DAY WHERE event_id IN (@old, @handling)",
+            "UPDATE processed_events SET processed_at = now() - interval '16 days', created_at = now() - interval '16 days' WHERE event_id IN (@old, @handling)",
             ("@old", old), ("@handling", handling));
 
         var deleted = await _events.DeleteExpiredAsync(Ct);
@@ -115,9 +115,9 @@ public sealed class ProcessedEventsTests(MySqlFixture mySql) : IAsyncLifetime
     [Fact]
     public async Task Ping_fails_when_the_database_is_unreachable()
     {
-        await using var down = new MySqlDataSource(MySqlFixture.UnreachableConnectionString);
+        await using var down = NpgsqlDataSource.Create(PostgresFixture.UnreachableConnectionString);
 
-        await Assert.ThrowsAsync<MySqlException>(() => new ProcessedEvents(down).PingAsync(Ct));
+        await Assert.ThrowsAnyAsync<NpgsqlException>(() => new ProcessedEvents(down).PingAsync(Ct));
         await _events.PingAsync(Ct);
     }
 }

@@ -8,7 +8,7 @@ A proof of concept for event-driven communication between .NET services on AWS,
 in an airline booking domain: the booking API saves each event to an outbox
 table, a relay publishes it to an SNS topic, and each consumer reads its own SQS
 queue with retries and a dead-letter queue.
-Everything runs locally: MySQL and the AWS Emulator in Docker, the .NET apps from
+Everything runs locally: PostgreSQL and the AWS Emulator in Docker, the .NET apps from
 the IDE or `dotnet run`. No AWS account is used. The design should carry over to
 real AWS with configuration changes only.
 
@@ -22,34 +22,38 @@ Before committing, search the diff for anything that looks internal.
 ## Commands
 
 ```powershell
-docker compose up -d                      # MySQL + AWS Emulator, project "event-driven-messaging-poc"
-docker compose down                       # stop; add -v to also wipe MySQL data
+docker compose up -d                      # PostgreSQL + AWS Emulator, project "event-driven-messaging-poc"
+docker compose down                       # stop; add -v to also wipe PostgreSQL data
 dotnet build EventDriven.Messaging.Poc.slnx
 dotnet run --project src/Booking.Api      # http://localhost:5000
 dotnet run --project src/Notifications.Worker
 dotnet run --project src/Reporting.Worker
-dotnet test --solution EventDriven.Messaging.Poc.slnx  # all tests; needs Docker (Testcontainers MySQL)
+dotnet test --solution EventDriven.Messaging.Poc.slnx  # all tests; needs Docker (Testcontainers PostgreSQL)
 dotnet test --project tests/Messaging.Tests --filter-class Messaging.Tests.EventConsumerTests
 ```
 
-Each app reads `appsettings.Development.json` (MySQL, emulator settings), so run
+Each app reads `appsettings.Development.json` (PostgreSQL, emulator settings), so run
 it with its launch profile, as above, not `--no-launch-profile`. Restart the
 apps after restarting the emulator: its keys and CA change on every start.
 
 Tests are xUnit v3 on Microsoft Testing Platform (`global.json` opts
 `dotnet test` into it, so filters are `--filter-class`, `--filter-method`, not
-`--filter`). They start their own `mysql:8.4` container (one per run, a fresh
+`--filter`). They start their own `postgres:18-alpine` container (one per run, a fresh
 database per test class) and replace SNS/SQS with NSubstitute stand-ins, so
 they need Docker but not the AWS Emulator. `Messaging` exposes internals to the
 test projects (`InternalsVisibleTo`); the API tests link
-`tests/Messaging.Tests/MySqlFixture.cs`. Some tests wait out real delays
+`tests/Messaging.Tests/PostgresFixture.cs`. Some tests wait out real delays
 (handler timeout, relay backoff), so a full run takes about a minute.
 
 ## Local infrastructure (`docker-compose.yml`)
 
-- **MySQL 8.4** on `127.0.0.1:3310`, user `poc` / `poc`. `docker/mysql/init/`
-  creates one database per service: `booking`, `notifications`, `reporting`. The
-  init script runs only when the `mysql-data` volume is empty.
+- **PostgreSQL 18** (`postgres:18-alpine`) on `127.0.0.1:5433`, user `poc` /
+  `poc` (superuser `postgres` / `postgres`). Version 18 is the newest major
+  Aurora PostgreSQL supports (community 19 is out, Aurora does not have it yet),
+  so keep local, tests and production on the same major. `docker/postgres/init/`
+  creates one database per service, owned by `poc`: `booking`,
+  `notifications`, `reporting`. The init script runs only when the
+  `postgres-data` volume is empty.
 - **AWS Emulator** (AWS's official emulator; no prebuilt image, so it is built
   from `docker/aws-emulator/Dockerfile`) on `https://127.0.0.1:9297`, one endpoint
   for every service, account `000000000000`, region `us-east-1`.
@@ -83,24 +87,32 @@ management), so a `PackageReference` has no `Version`.
 | `Reporting.Worker` | Consumer standing in for reporting: both booking events on one queue. Logs only; has the failure demo switch. |
 
 Dependencies are production-safe on purpose: the official AWS SDK (SNS, SQS),
-`MySqlConnector` with plain SQL, and Microsoft.Extensions. Wolverine was tried
+Npgsql with plain SQL, and Microsoft.Extensions. Wolverine was tried
 first and dropped; see "Findings" below.
 
 ### Producer: outbox (no data loss once the API returns 202)
 
 - `EventOutbox.RaiseAsync` inserts the CloudEvent into `outbox_events` and
-  returns; the API answers 202 even while SNS is down. Only a MySQL failure
+  returns; the API answers 202 even while SNS is down. Only a database failure
   returns 503 (nothing saved, the caller retries). A real service passes its own
   transaction so the event commits with its business change: any
-  `DbTransaction`, from MySqlConnector or from EF Core
+  `NpgsqlTransaction`, directly or from EF Core
   (`Database.CurrentTransaction.GetDbTransaction()`). Tests cover EF Core 10
-  with Oracle's `MySql.EntityFrameworkCore` (MySql.Data driver).
+  with `Npgsql.EntityFrameworkCore.PostgreSQL` 10.x (EF Core 10; its 11.x needs
+  EF Core 11).
 - `RaiseAsync(..., delay:)` saves the event with a later `due_at`; the relay
-  publishes it once due (up to one 5 s poll later). The wait lives in MySQL, so
+  publishes it once due (up to one 5 s poll later). The wait lives in PostgreSQL, so
   it survives restarts and has no 15-minute SQS limit. Used for the payment
   status check.
-- The event ID is a UUIDv5 of type + business key (the PNR), so a repeated call
-  saves nothing new (`INSERT IGNORE`) and a republished event keeps its ID.
+- Every event gets a new UUIDv7 ID (a booking is confirmed, changed and
+  cancelled many times). Retries are recognised by the client's
+  `Idempotency-Key` header, which every POST requires: `RaiseAsync(...,
+  idempotencyKey: IdempotencyKey.For(key, request))` stores the key and a
+  SHA-256 of the request with the row (unique per event type and key). The
+  same key again returns the first event (`"isNew": false`); the same key with
+  a different request throws `IdempotencyKeyReusedException` (API: 422). Keys
+  live as long as the row (7 days after publishing). A republished event
+  keeps its ID.
 - `OutboxRelay` publishes pending rows (`FOR UPDATE SKIP LOCKED`, safe with
   several instances), retrying each with backoff 1, 2, 4 ... capped at 60 s,
   forever; an event unpublished 5 minutes after it was due is logged as an
@@ -128,6 +140,13 @@ first and dropped; see "Findings" below.
   short lease while handling, so duplicates and parallel deliveries are handled
   once. A crash between handling and marking means one more handling
   (at-least-once). IDs are kept 15 days, longer than SQS keeps any message.
+- Order is not guaranteed. Booking events carry `bookingVersion` (the
+  booking's version in the booking service). `EntityVersions`
+  (`entity_versions` table, created with every consumer) records the newest
+  version per entity; `RecordIfLatestAsync` returns false for an older one.
+  Notifications skips stale events (no itinerary after a cancellation);
+  Reporting records every event, so it does not use it. Rows not updated for
+  15 days are deleted.
 - If the consumer's database is down, the consumer pauses receiving until it
   answers (checked every 5 s), so waiting messages keep their deliveries
   instead of ending in the DLQ. Only a message received as the outage starts
@@ -170,7 +189,7 @@ then dead-lettered to `booking-payment-status-checks-dlq`.
 All pass: fan-out; one consumer down; broker paused (202 in ~0.4 s, delivered
 5 s after recovery); retry backoff to the DLQ in ~61 s and replay; duplicate
 delivery and republish dropped; malformed messages to the DLQ; SNS filter drops
-other types; 12 parallel calls per PNR give one event; MySQL down gives 503;
+other types; 12 parallel calls per PNR give one event; database down gives 503;
 emulator restart with events waiting in the outbox; consumer database down
 for 100 s (consumers paused, nothing in the DLQ, all handled after recovery).
 
@@ -179,6 +198,11 @@ each worker's one queue; delayed check published ~5 s after due; unknown
 payment status and the Reporting failure demo each dead-lettered with their own
 retry timings, both replayed; a delayed event survived an API restart; workers
 never receive payment events.
+
+On PostgreSQL 18 (this branch, live): the same scenarios plus 36 parallel
+calls for 3 PNRs (one event each), reporting database unreachable for ~75 s
+(paused, nothing in the DLQ, all handled after), whole database down (503),
+and a delayed event across an API restart. See report section 6.6.
 
 Why not Wolverine 6.68 (tried first): its CloudEvents writer dead-lettered
 events reloaded from the outbox; unreadable messages were copied to the DLQ but
@@ -196,13 +220,11 @@ NextToken"), so locally topic ARNs come from `CreateTopic`.
   - CloudWatch alarms on DLQ depth (`ApproximateNumberOfMessagesVisible` > 0)
     and on the relay's "still unpublished" error. Without the DLQ alarm, dead
     letters expire unseen after 14 days: the one remaining way to lose events.
-  - Multi-AZ MySQL with backups: unpublished events live in the outbox.
+  - Multi-AZ Aurora PostgreSQL with backups: unpublished events live in the outbox.
   - IAM: the API may only publish to its topic; each worker may only read
     its own queue.
   - Raise events in the booking service's own transaction, not from an open
     HTTP endpoint; any HTTP trigger needs authentication.
-  - On a repeated event with different data, return 409 instead of silently
-    keeping the first version (the event ID depends only on type and PNR).
 
 ## Conventions
 
