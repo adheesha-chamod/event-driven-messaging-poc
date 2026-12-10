@@ -84,13 +84,13 @@ Invoke-RestMethod -Method Post -Uri http://localhost:5000/v1/bookings/ABC123/con
 
 What to expect:
 
-- The API answers **202 Accepted** with the event's ID.
+- The API answers **202 Accepted** with the event type and `"isNew": true`.
 - Within a second or two, the Notifications worker logs
   `Sending itinerary for booking ABC123` and the Reporting worker logs
   `Recorded sale for booking ABC123`.
 - Every POST needs an `Idempotency-Key` header; without one the API returns
-  **400**. Retrying with the same key returns the same event ID with
-  `"isNew": false`, and the workers log nothing new. The same key with a
+  **400**. Retrying with the same key returns `"isNew": false`, and the
+  workers log nothing new. The same key with a
   different request returns **422**. A new key is a new event, even for the
   same booking.
 - Events can arrive out of order; the POC does not handle this (see
@@ -108,9 +108,11 @@ What to expect:
 1. In `src/Reporting.Worker/appsettings.Development.json`, set
    `"FailPnrPrefix": "FAIL"`. The worker picks this up without a restart.
 2. Confirm booking `FAIL01` (there's a request for it in the `.http` file).
-3. Watch the Reporting worker retry after 4, 8, 16 and 32 seconds, then move the
-   message to its dead-letter queue, about a minute after the request. The
-   Notifications worker handles the same booking normally.
+3. Watch the Reporting worker retry after 4, 8, 16 and 32 seconds (each up to
+   about 5 seconds later), then move the event to its dead-letter queue, about
+   75 seconds after the request. The dead letter is the original CloudEvent,
+   with the error in its message attributes. The Notifications worker handles
+   the same booking normally.
 4. Set `"FailPnrPrefix"` back to `""`.
 5. Replay the failed message with the AWS CLI (see below):
 
@@ -167,16 +169,15 @@ dotnet test --project tests/Messaging.Tests
 Run one test class:
 
 ```powershell
-dotnet test --project tests/Messaging.Tests --filter-class Messaging.Tests.EventConsumerTests
+dotnet test --project tests/Messaging.Tests --filter-class Messaging.Tests.CloudEventWireTests
 ```
 
-The first run downloads the `postgres:18-alpine` image. A full run takes about a minute,
-because some tests wait out real retry delays and timeouts.
+The first run downloads the `postgres:18-alpine` image.
 
 | Project | Covers |
 |---|---|
-| `tests/Messaging.Tests` | Event format and IDs, retry settings and their checks, saving and publishing events (including SNS outages, delayed events, and EF Core 10 transactions with the Npgsql provider), receiving events (several types on one queue, success, duplicates, failures and retries, malformed messages, timeouts, database outages), and local queue setup |
-| `tests/Booking.Api.Tests` | The booking API: confirmation (accepted, repeated and parallel requests, validation errors, SNS down, database down), cancellation, and scheduling a payment status check |
+| `tests/Messaging.Tests` | Event format and IDs, the CloudEvents wire format through Wolverine (events reloaded from the outbox, malformed bodies, dead letters and their replay), retry settings and their checks, topology and local queue setup |
+| `tests/Booking.Api.Tests` | The booking API with Wolverine's outbox on PostgreSQL: confirmation (published event, repeated and parallel requests, validation errors, database unavailable), cancellation, and scheduling a payment status check |
 
 ## Stop and clean up
 
@@ -199,7 +200,7 @@ docker compose down -v
 | `src/Booking.Api` | The booking API |
 | `src/Notifications.Worker`, `src/Reporting.Worker` | The two worker services |
 | `src/Contracts` | The shared event definitions |
-| `src/Messaging` | Shared messaging code used by all three services |
+| `src/Messaging` | Shared messaging setup (Wolverine with SNS, SQS and PostgreSQL) used by all three services |
 | `tests/` | Automated tests |
 | `docker/`, `docker-compose.yml` | Local PostgreSQL and AWS emulator |
 

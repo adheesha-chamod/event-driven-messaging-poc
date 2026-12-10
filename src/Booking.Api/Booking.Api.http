@@ -16,8 +16,8 @@ Idempotency-Key: {{$uuid}}
   "passengerCount": 2
 }
 
-### Retry with a fixed key: run it twice; the second time returns the same
-### event ID with "isNew": false and publishes nothing new
+### Retry with a fixed key: run it twice; the second time returns
+### "isNew": false and publishes nothing new
 POST {{host}}/v1/bookings/{{pnr}}/confirmation
 Content-Type: application/json
 Idempotency-Key: confirm-abc123-v1

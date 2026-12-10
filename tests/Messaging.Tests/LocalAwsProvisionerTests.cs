@@ -4,7 +4,7 @@ using Amazon.SimpleNotificationService.Model;
 using Amazon.SQS;
 using Amazon.SQS.Model;
 using Messaging.Aws;
-using Messaging.Consumers;
+using Contracts;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 
@@ -37,15 +37,13 @@ public sealed class LocalAwsProvisionerTests
     [Fact]
     public async Task Queue_reading_two_topics_gets_a_subscription_per_topic_and_a_policy_allowing_both()
     {
-        var subscription = new EventSubscription("reporting", new ConsumerOptions { MaxReceiveCount = 3 },
-            new Dictionary<string, IReadOnlyList<string>>
-            {
-                ["booking-events"] = ["booking.confirmed.v1", "booking.cancelled.v1"],
-                ["payment-events"] = ["payment.status-check-due.v1"]
-            });
+        var messaging = new MessagingBuilder().Consume("reporting", events => events
+            .Receive<BookingConfirmed>("booking-events")
+            .Receive<BookingCancelled>("booking-events")
+            .Receive<PaymentStatusCheckDue>("payment-events"));
 
-        await new LocalAwsProvisioner(_sns, _sqs, [subscription], NullLogger<LocalAwsProvisioner>.Instance)
-            .ProvisionAsync([], Ct);
+        await new LocalAwsProvisioner(_sns, _sqs, messaging, NullLogger<LocalAwsProvisioner>.Instance)
+            .ProvisionAsync(Ct);
 
         var queueAttributes = (Dictionary<string, string>)_sqs.ReceivedCalls()
             .Single(c => c.GetMethodInfo().Name == nameof(IAmazonSQS.SetQueueAttributesAsync)
@@ -54,7 +52,7 @@ public sealed class LocalAwsProvisionerTests
         var allowed = JsonNode.Parse(queueAttributes["Policy"])!["Statement"]!.AsArray()
             .Select(s => (string)s!["Condition"]!["ArnEquals"]!["aws:SourceArn"]!);
         Assert.Equal(["arn:aws:sns:us-east-1:000000000000:booking-events", "arn:aws:sns:us-east-1:000000000000:payment-events"], allowed);
-        Assert.Equal(3, (int)JsonNode.Parse(queueAttributes["RedrivePolicy"])!["maxReceiveCount"]!);
+        Assert.Equal(Topology.MaxReceiveCount, (int)JsonNode.Parse(queueAttributes["RedrivePolicy"])!["maxReceiveCount"]!);
 
         var filters = _sns.ReceivedCalls()
             .Where(c => c.GetArguments()[0] is SetSubscriptionAttributesRequest { AttributeName: "FilterPolicy" })

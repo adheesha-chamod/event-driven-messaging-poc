@@ -5,11 +5,12 @@
     <PackageReference Include="AWSSDK.SQS" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
     <PackageReference Include="Microsoft.Extensions.Options.ConfigurationExtensions" />
-    <PackageReference Include="Npgsql.DependencyInjection" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <EmbeddedResource Include="Sql\*.sql" LogicalName="Messaging.Sql.%(Filename)%(Extension)" />
+    <PackageReference Include="WolverineFx" />
+    <PackageReference Include="WolverineFx.AmazonSns" />
+    <PackageReference Include="WolverineFx.AmazonSqs" />
+    <PackageReference Include="WolverineFx.Postgresql" />
+    <!-- Wolverine generates its handler code at startup (its default mode). -->
+    <PackageReference Include="WolverineFx.RuntimeCompilation" />
   </ItemGroup>
 
   <ItemGroup>

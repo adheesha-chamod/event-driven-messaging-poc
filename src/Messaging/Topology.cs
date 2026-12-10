@@ -12,12 +12,16 @@ public static class Topology
     /// <summary>Each queue's dead-letter queue is its own name plus "-dlq".</summary>
     public static string DeadLetterQueueFor(string queue) => $"{queue}-dlq";
 
-    /// <summary>How long published events stay in the outbox table.</summary>
-    public static readonly TimeSpan OutboxRetention = TimeSpan.FromDays(7);
+    /// <summary>
+    /// PostgreSQL schema of Wolverine's outbox, inbox and scheduled messages,
+    /// in each service's own database.
+    /// </summary>
+    public const string WolverineSchema = "wolverine";
 
     /// <summary>
-    /// How long a handled event ID is remembered: longer than SQS keeps any
-    /// message, including in a dead-letter queue, so no copy can outlive it.
+    /// How long a handled event ID stays in the inbox, so a duplicate is
+    /// dropped: longer than SQS keeps any message, including in a dead-letter
+    /// queue, so no copy can outlive it.
     /// </summary>
     public static readonly TimeSpan ProcessedEventRetention = TimeSpan.FromDays(15);
 
@@ -27,4 +31,12 @@ public static class Topology
     /// without losing events.
     /// </summary>
     public static readonly TimeSpan MessageRetention = TimeSpan.FromDays(14);
+
+    /// <summary>
+    /// Receives after which SQS itself moves a message to the dead-letter
+    /// queue. Wolverine retries failed events from its own inbox and
+    /// dead-letters them itself; this is only a safety net for a message the
+    /// consumer receives but never manages to take in.
+    /// </summary>
+    public const int MaxReceiveCount = 10;
 }

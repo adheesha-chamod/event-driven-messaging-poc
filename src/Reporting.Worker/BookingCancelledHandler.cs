@@ -1,18 +1,18 @@
 using Contracts;
-using Messaging.Consumers;
+using Messaging.CloudEvents;
+using Wolverine;
 
 namespace Reporting.Worker;
 
 /// <summary>Stands in for the reporting service: logs each cancellation.</summary>
-public sealed class BookingCancelledHandler(ILogger<BookingCancelledHandler> logger) : IEventHandler<BookingCancelled>
+public sealed class BookingCancelledHandler(ILogger<BookingCancelledHandler> logger)
 {
-    public Task HandleAsync(BookingCancelled message, EventContext context, CancellationToken ct)
+    public void Handle(BookingCancelled message, Envelope envelope)
     {
-        logger.LogInformation("Received {EventType} (delivery {Delivery}):{NewLine}{Event}",
-            context.EventType, context.Delivery, Environment.NewLine, EventJson.Format(message, context));
+        logger.LogInformation("Received event (attempt {Attempt}):{NewLine}{Event}",
+            envelope.Attempts, Environment.NewLine, CloudEventLog.Indented(envelope));
 
         logger.LogInformation("Recorded cancellation of booking {Pnr} ({Reason}), event {EventId}",
-            message.Pnr, message.Reason, context.EventId);
-        return Task.CompletedTask;
+            message.Pnr, message.Reason, CloudEventLog.EventId(envelope));
     }
 }

@@ -11,10 +11,10 @@ public class Program
     public static async Task Main(string[] args)
     {
         var builder = Host.CreateApplicationBuilder(args);
-        builder.AddMessaging(connectionStringName: "Reporting");
-        builder.AddEventConsumer(Queue, handlers => handlers
-            .Handle<BookingConfirmed, BookingConfirmedHandler>(Topics.BookingEvents)
-            .Handle<BookingCancelled, BookingCancelledHandler>(Topics.BookingEvents));
+        builder.AddMessaging(connectionStringName: "Reporting", messaging => messaging
+            .Consume(Queue, events => events
+                .Receive<BookingConfirmed>(Topics.BookingEvents)
+                .Receive<BookingCancelled>(Topics.BookingEvents)));
 
         if (builder.Environment.IsDevelopment())
         {

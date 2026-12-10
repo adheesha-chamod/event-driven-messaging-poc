@@ -1,6 +1,7 @@
 using Contracts;
-using Messaging.Consumers;
+using Messaging.CloudEvents;
 using Microsoft.Extensions.Options;
+using Wolverine;
 
 namespace Booking.Api.Payments;
 
@@ -12,9 +13,9 @@ namespace Booking.Api.Payments;
 /// </summary>
 public sealed class PaymentStatusCheckHandler(
     IOptionsMonitor<PaymentOptions> payments,
-    ILogger<PaymentStatusCheckHandler> logger) : IEventHandler<PaymentStatusCheckDue>
+    ILogger<PaymentStatusCheckHandler> logger)
 {
-    public Task HandleAsync(PaymentStatusCheckDue message, EventContext context, CancellationToken ct)
+    public void Handle(PaymentStatusCheckDue message, Envelope envelope)
     {
         var unknownPrefix = payments.CurrentValue.UnknownStatusRefPrefix;
         if (!string.IsNullOrEmpty(unknownPrefix) && message.PaymentRef.StartsWith(unknownPrefix, StringComparison.Ordinal))
@@ -24,8 +25,7 @@ public sealed class PaymentStatusCheckHandler(
         }
 
         logger.LogInformation(
-            "Checked status of payment {PaymentRef} for booking {Pnr} (started {StartedAt}, delivery {Delivery}), event {EventId}",
-            message.PaymentRef, message.Pnr, message.PaymentStartedAt, context.Delivery, context.EventId);
-        return Task.CompletedTask;
+            "Checked status of payment {PaymentRef} for booking {Pnr} (started {StartedAt}, attempt {Attempt}), event {EventId}",
+            message.PaymentRef, message.Pnr, message.PaymentStartedAt, envelope.Attempts, CloudEventLog.EventId(envelope));
     }
 }

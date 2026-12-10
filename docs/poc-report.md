@@ -11,6 +11,11 @@
 > **Database note (branch `postgres-db`).** Sections 1–12 record the evaluation
 > on MySQL, kept as it was run. On this branch the code runs on PostgreSQL 18;
 > section 6.6 covers that change and its test results.
+>
+> **Wolverine note (branch `wolverine`).** This branch runs the same POC on
+> Wolverine 6.68.1 with PostgreSQL 18 instead of the hand-written library.
+> Section 6.7 covers the setup, what still needed work-arounds, and the
+> results.
 
 ---
 
@@ -464,6 +469,100 @@ Wolverine step:
 
 **Next:** repeat the Wolverine trial on this baseline (section 6.4 lists the
 work-arounds W1, W2, W3 and W5 still need).
+
+### 6.7 Wolverine on PostgreSQL (trial 2, 10 December 2026, branch `wolverine`)
+
+The hand-written outbox, relay, consumer and `processed_events` were
+replaced by Wolverine 6.68.1 (latest stable; 7.0 is a release candidate)
+with its PostgreSQL storage. Everything else stayed: the same events, topics,
+queues, DLQs, CloudEvents format, Idempotency-Key rules and retry timings.
+
+**Setup**
+
+| Concern | How it is done with Wolverine |
+|---|---|
+| Outbox (producer) | `IDbContextOutbox<BookingDbContext>` (EF Core 10, Npgsql 10.0.4): the idempotency key row and the event commit in one transaction; Wolverine then sends to SNS and retries from `wolverine_outgoing_envelopes`. One Npgsql driver for both. |
+| Delayed events | `DeliveryOptions.ScheduleDelay`; kept in `wolverine_incoming_envelopes` until due. |
+| Inbox (consumer) | Durable inbox: each message is saved, then deleted from SQS; duplicates by envelope ID are dropped. Handled IDs kept 15 days. |
+| Retries | `ScheduleRetry(4, 8, 16, 32 s)` from the inbox, then `MoveToErrorQueue` to `<queue>-dlq`. Set per service from `ConsumerOptions`. |
+| Wire format | Our own Wolverine serializer and SNS/SQS mapper (about 200 lines) write plain CloudEvents with no Wolverine headers. |
+| Handlers | Plain Wolverine handler classes, found by convention. |
+| AWS resources | Unchanged: Terraform on AWS, `LocalAwsProvisioner` locally (Wolverine does not set filter policies, queue policies or retention). |
+
+The shared library went from about 1,600 lines plus SQL scripts to about 975
+lines; the idempotency code (about 240 lines) moved into the booking service,
+where the HTTP concern belongs.
+
+**The earlier defects, re-checked**
+
+| # | Status in 6.68.1 | What this branch does |
+|---|---|---|
+| W1 | **Still present.** Reproduced: Wolverine's `CloudEventsMapper` throws "Message is null" for an envelope that has only its stored body. Its output also has `"source": null`, which breaks the CloudEvents spec. | Our serializer stores the whole CloudEvent as the envelope body, so a reloaded envelope is sent exactly as saved. |
+| W2 | Avoided. | The mapper never throws: a body that is not a CloudEvent is marked `unreadable`, has no handler, and goes to the DLQ through Wolverine's normal path, which deletes it from the queue. |
+| W3 | Not used. | Replay is the SQS move task. |
+| W4 | **Not seen.** With PostgreSQL, EF Core and Wolverine share Npgsql. 12 parallel requests with one key gave one event; the 11 rolled-back requests sent nothing. | |
+| W5 | Avoided. | Retries come from Wolverine's inbox (`ScheduleRetry`), not SQS visibility. |
+
+**New problems found and fixed**
+
+| # | Problem | Fix |
+|---|---|---|
+| W6 | Wolverine writes dead letters to SQS in its own binary envelope format (base64, with the stack trace and local file paths), not the original message. An SQS move task cannot replay that, and non-.NET tools cannot read it. | The DLQ endpoint uses our mapper: the dead letter is the original CloudEvent, with `exception-type`, `exception-message` and `failed-at` as message attributes. |
+| W7 | **A replayed dead letter is silently dropped.** Wolverine records a dead-lettered event as handled in its inbox, so the replayed copy (same ID) is discarded as a duplicate. | A replayed copy carries `failed-at`; the mapper gives it its own inbox ID, derived from the event ID and `failed-at`, so it is handled once (copies of the same replay still share that ID). The listener must request that attribute explicitly. |
+| W8 | Wolverine looks up SNS topics by listing them, which the AWS Emulator cannot page. | Locally only, Wolverine may create topics (idempotent). Not an issue on AWS. |
+| W9 | It still initialises its default `wolverine-dead-letter-queue` unless the default DLQ name is changed. | Default DLQ name set to the service's own DLQ. |
+
+**Behaviour changes against the hand-written library**
+
+- Retries start up to about 5 s late (Wolverine polls scheduled messages), so
+  the failure demo reaches the DLQ after about 77 s instead of 61 s.
+- After a crash, events waiting in the outbox are sent only once Wolverine
+  declares the dead instance stale (two missed health checks): about 70 s
+  after the restart, against 5 s with the hand-written relay. Nothing is lost.
+- The API no longer returns the event ID: Wolverine assigns it when sending,
+  and the outbox API does not expose it.
+- Wolverine adds its own tables and background agents (node registry, leader
+  election, durability agent) to each service database.
+
+**Live results** (all pass)
+
+- Fan-out: one confirmation and one cancellation reached both workers as
+  plain CloudEvents; retry with the same key gave `"isNew": false`; the same
+  key with another request gave 422.
+- 12 parallel requests with one key: all 202, one `"isNew": true`, each
+  worker handled the event once.
+- Duplicate delivery (the same CloudEvent sent twice to a queue): handled
+  once, the second discarded by the inbox.
+- Malformed messages (not JSON; missing required fields; unknown type): all
+  in the DLQ with the original body and the reason, none left in the queue.
+- Reporting failure demo: retried at about 4, 8, 16 and 32 s, dead-lettered
+  after 77 s as the original CloudEvent, replayed with a move task and handled
+  (after fixing W7).
+- Payment check: the normal check handled about 20 s after scheduling; the
+  unknown-status check retried after 5, 10 and 20 s and was dead-lettered.
+
+- Broker paused, then the API killed with events waiting: with the emulator
+  paused, a confirmation answered 202 in 0.75 s and a payment check was
+  scheduled; the API was killed with both in its tables. After the emulator
+  resumed and the API restarted, the confirmation reached both workers (W1
+  fixed: the reloaded event was sent unchanged) and the delayed check ran
+  after the restart.
+- Booking database unreachable: 503 in 0.35 s, nothing saved; the next
+  request after recovery was accepted and delivered once.
+- Reporting database unreachable for 85 s: the worker stopped taking
+  messages (3 events stayed in its SQS queue, DLQ empty) while Notifications
+  handled them; all 3 were handled 12 s after recovery.
+- Workers never received payment events (SNS filter policies).
+
+**Automated tests:** 89 of 89 pass (Wolverine's own tracking for what the
+API sends, a real PostgreSQL 18 database per test class).
+
+**Verdict.** On PostgreSQL, Wolverine meets every success criterion of this
+POC, with two work-arounds that stay in the shared library (the CloudEvents
+serializer and mapper, W1 and W6, and the replay ID, W7). It removes the
+hand-written outbox, relay and consumer, and adds a framework the team must
+learn and upgrade. W1 and W7 should be reported to the Wolverine project and
+re-checked on each upgrade; the tests in `CloudEventWireTests` cover both.
 
 ---
 

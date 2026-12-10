@@ -18,8 +18,8 @@ curl --location 'http://localhost:5000/v1/bookings/ABC123/confirmation' \
 
 ==========================================================================================================
 
-Retry with a fixed Idempotency-Key (send it twice; the second time returns the same
-event ID with "isNew": false and publishes nothing new):
+Retry with a fixed Idempotency-Key (send it twice; the second time returns
+"isNew": false and publishes nothing new):
 
 curl --location 'http://localhost:5000/v1/bookings/ABC123/confirmation' \
 --header 'Content-Type: application/json' \

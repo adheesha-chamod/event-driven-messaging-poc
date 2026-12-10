@@ -1,18 +1,18 @@
 using Contracts;
-using Messaging.Consumers;
+using Messaging.CloudEvents;
+using Wolverine;
 
 namespace Notifications.Worker;
 
 /// <summary>Stands in for sending the cancellation message. It only logs.</summary>
-public sealed class BookingCancelledHandler(ILogger<BookingCancelledHandler> logger) : IEventHandler<BookingCancelled>
+public sealed class BookingCancelledHandler(ILogger<BookingCancelledHandler> logger)
 {
-    public Task HandleAsync(BookingCancelled message, EventContext context, CancellationToken ct)
+    public void Handle(BookingCancelled message, Envelope envelope)
     {
-        logger.LogInformation("Received {EventType} (delivery {Delivery}):{NewLine}{Event}",
-            context.EventType, context.Delivery, Environment.NewLine, EventJson.Format(message, context));
+        logger.LogInformation("Received event (attempt {Attempt}):{NewLine}{Event}",
+            envelope.Attempts, Environment.NewLine, CloudEventLog.Indented(envelope));
 
         logger.LogInformation("Sending cancellation notice for booking {Pnr} ({Reason}), event {EventId}",
-            message.Pnr, message.Reason, context.EventId);
-        return Task.CompletedTask;
+            message.Pnr, message.Reason, CloudEventLog.EventId(envelope));
     }
 }

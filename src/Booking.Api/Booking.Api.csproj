@@ -2,6 +2,8 @@
 
     <ItemGroup>
         <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
+        <PackageReference Include="Npgsql.EntityFrameworkCore.PostgreSQL" />
+        <PackageReference Include="WolverineFx.EntityFrameworkCore" />
         <ProjectReference Include="..\Contracts\Contracts.csproj" />
     </ItemGroup>
 

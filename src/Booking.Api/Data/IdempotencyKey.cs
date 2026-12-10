@@ -2,12 +2,12 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Messaging.CloudEvents;
 
-namespace Messaging.Outbox;
+namespace Booking.Api.Data;
 
 /// <summary>
-/// A client's Idempotency-Key and a hash of the request it came with. The
-/// outbox saves one event per key and event type: the same key again returns
-/// that event, and the same key with a different request is refused
+/// A client's Idempotency-Key and a hash of the request it came with. One
+/// event is raised per key and event type: the same key again raises nothing,
+/// and the same key with a different request is refused
 /// (<see cref="IdempotencyKeyReusedException"/>).
 /// </summary>
 public sealed record IdempotencyKey
@@ -44,7 +44,4 @@ public sealed record IdempotencyKey
 
 /// <summary>An idempotency key was sent again with a different request.</summary>
 public sealed class IdempotencyKeyReusedException(string key, string eventType)
-    : Exception($"Idempotency key '{key}' was already used for a different {eventType} request.")
-{
-    public string Key { get; } = key;
-}
+    : Exception($"Idempotency key '{key}' was already used for a different {eventType} request.");

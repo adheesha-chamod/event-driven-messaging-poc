@@ -1,11 +1,10 @@
-using Messaging;
-using Messaging.Tests;
+using Booking.Api.Tests;
 using Npgsql;
 using Testcontainers.PostgreSql;
 
 [assembly: AssemblyFixture(typeof(PostgresFixture))]
 
-namespace Messaging.Tests;
+namespace Booking.Api.Tests;
 
 /// <summary>
 /// One PostgreSQL container for the whole test run, the same major version as
@@ -27,8 +26,8 @@ public sealed class PostgresFixture : IAsyncLifetime
 
     public ValueTask DisposeAsync() => _container.DisposeAsync();
 
-    /// <summary>Creates an empty database with the given Messaging/Sql scripts applied.</summary>
-    public async Task<NpgsqlDataSource> CreateDatabaseAsync(params string[] scripts)
+    /// <summary>Creates an empty database and runs the given SQL in it.</summary>
+    public async Task<NpgsqlDataSource> CreateDatabaseAsync(params string[] sql)
     {
         var name = $"t_{Guid.NewGuid():N}";
         await using (var server = new NpgsqlConnection(_container.GetConnectionString()))
@@ -45,10 +44,10 @@ public sealed class PostgresFixture : IAsyncLifetime
             PersistSecurityInfo = true
         };
         var dataSource = NpgsqlDataSource.Create(connectionString.ConnectionString);
-        foreach (var script in scripts)
+        foreach (var script in sql)
         {
             await using var connection = await dataSource.OpenConnectionAsync();
-            await using var command = new NpgsqlCommand(SchemaScript.Read(script), connection);
+            await using var command = new NpgsqlCommand(script, connection);
             await command.ExecuteNonQueryAsync();
         }
 

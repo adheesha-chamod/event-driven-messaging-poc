@@ -2,31 +2,31 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json.Nodes;
-using Amazon.SimpleNotificationService;
-using Amazon.SimpleNotificationService.Model;
-using Amazon.SQS;
+using Booking.Api.Data;
+using Contracts;
 using Messaging.CloudEvents;
-using Messaging.Tests;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
-using NSubstitute;
+using Wolverine;
+using Wolverine.Tracking;
 
 namespace Booking.Api.Tests;
 
+/// <summary>
+/// The real API on its own PostgreSQL database, with Wolverine's outbox. SNS
+/// and SQS are switched off (Wolverine's stand-in records what would be sent).
+/// </summary>
 public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncLifetime
 {
-    private const string TopicArn = "arn:aws:sns:us-east-1:000000000000:booking-events";
     private NpgsqlDataSource _db = null!;
     private BookingApi _api = null!;
     private HttpClient _client = null!;
 
     public async ValueTask InitializeAsync()
     {
-        _db = await postgres.CreateDatabaseAsync("outbox_events.sql");
+        _db = await postgres.CreateDatabaseAsync(BookingDbContext.CreateTablesSql);
         _api = new BookingApi(_db.ConnectionString);
         _client = _api.CreateClient();
     }
@@ -48,6 +48,8 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
 
     private static string NewKey() => Guid.NewGuid().ToString();
 
+    private static CancellationToken Ct => TestContext.Current.CancellationToken;
+
     /// <summary>POSTs <paramref name="body"/> as JSON with an Idempotency-Key, a new one unless given.</summary>
     private static Task<HttpResponseMessage> PostAsync(HttpClient client, string url, object body, string? key = "")
     {
@@ -57,47 +59,71 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
             request.Headers.Add("Idempotency-Key", key == "" ? NewKey() : key);
         }
 
-        return client.SendAsync(request, TestContext.Current.CancellationToken);
+        return client.SendAsync(request, Ct);
     }
 
     private Task<HttpResponseMessage> ConfirmAsync(string pnr, object? body = null, string? key = "") =>
         PostAsync(_client, $"/v1/bookings/{pnr}/confirmation", body ?? Body(), key);
 
     private static async Task<JsonNode> JsonAsync(HttpResponseMessage response) =>
-        JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
+        JsonNode.Parse(await response.Content.ReadAsStringAsync(Ct))!;
 
-    private Task<long> OutboxCountAsync() => _db.ScalarAsync<long>("SELECT COUNT(*) FROM outbox_events");
+    private Task<long> KeyCountAsync() => _db.ScalarAsync<long>("SELECT COUNT(*) FROM idempotency_keys");
+
+    /// <summary>Runs <paramref name="action"/> and returns the events Wolverine sent meanwhile.</summary>
+    /// <remarks>
+    /// With external transports included, tracking waits for each sent event
+    /// to be received, which never happens with SNS switched off; so it
+    /// records for a fixed time instead (sends take well under a second).
+    /// </remarks>
+    private async Task<Envelope[]> SentDuringAsync(Func<Task> action)
+    {
+        var session = await _api.Services.TrackActivity()
+            .IncludeExternalTransports()
+            .Timeout(TimeSpan.FromSeconds(3))
+            .DoNotAssertOnTimeout()
+            .ExecuteAndWaitAsync((IMessageContext _) => action());
+        return session.Sent.Envelopes().ToArray();
+    }
+
+    private static CloudEvent CloudEventOf(Envelope envelope) => CloudEvent.Parse(Encoding.UTF8.GetString(envelope.Data!));
 
     [Fact]
-    public async Task Confirming_a_booking_accepts_it_and_saves_one_event()
+    public async Task Confirming_a_booking_publishes_one_cloudevent_to_the_booking_events_topic()
     {
         var pnr = NewPnr();
+        HttpResponseMessage response = null!;
 
-        var response = await ConfirmAsync(pnr);
+        var sent = await SentDuringAsync(async () => response = await ConfirmAsync(pnr));
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
+        var json = await JsonAsync(response);
         Assert.Equal("booking.confirmed.v1", (string?)json["eventType"]);
         Assert.True((bool)json["isNew"]!);
-        var body = await _db.ScalarAsync<string>("SELECT body FROM outbox_events WHERE id = @id", ("@id", (string)json["eventId"]!));
-        var data = CloudEvent.Parse(body!).ReadData<Contracts.BookingConfirmed>();
+
+        var envelope = Assert.Single(sent);
+        Assert.Equal("sns://booking-events", envelope.Destination!.ToString().TrimEnd('/'));
+        var cloudEvent = CloudEventOf(envelope);
+        Assert.Equal(("booking.confirmed.v1", "Booking.Api", envelope.Id.ToString()), (cloudEvent.Type, cloudEvent.Source, cloudEvent.Id));
+        Assert.Equal(7, Guid.Parse(cloudEvent.Id).Version);
+        var data = cloudEvent.ReadData<BookingConfirmed>();
         Assert.Equal((pnr, 125.5m, 2), (data.Pnr, data.TotalAmount, data.PassengerCount));
     }
 
     [Fact]
-    public async Task Retry_with_the_same_idempotency_key_returns_the_same_event_and_saves_nothing_new()
+    public async Task Retry_with_the_same_idempotency_key_raises_nothing_new()
     {
         var pnr = NewPnr();
         var key = NewKey();
-        var first = await JsonAsync(await ConfirmAsync(pnr, key: key));
+        await SentDuringAsync(() => ConfirmAsync(pnr, key: key));
+        HttpResponseMessage response = null!;
 
-        var response = await ConfirmAsync(pnr, key: key);
+        var sent = await SentDuringAsync(async () => response = await ConfirmAsync(pnr, key: key));
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        var second = await JsonAsync(response);
-        Assert.Equal((string?)first["eventId"], (string?)second["eventId"]);
-        Assert.False((bool)second["isNew"]!);
-        Assert.Equal(1, await OutboxCountAsync());
+        Assert.False((bool)(await JsonAsync(response))["isNew"]!);
+        Assert.Empty(sent);
+        Assert.Equal(1, await KeyCountAsync());
     }
 
     [Fact]
@@ -105,12 +131,13 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
     {
         var pnr = NewPnr();
 
-        var first = await JsonAsync(await ConfirmAsync(pnr));
-        var second = await JsonAsync(await ConfirmAsync(pnr));
+        var sent = await SentDuringAsync(async () =>
+        {
+            await ConfirmAsync(pnr);
+            await ConfirmAsync(pnr);
+        });
 
-        Assert.True((bool)first["isNew"]! && (bool)second["isNew"]!);
-        Assert.NotEqual((string?)first["eventId"], (string?)second["eventId"]);
-        Assert.Equal(2, await OutboxCountAsync());
+        Assert.Equal(2, sent.Select(e => e.Id).Distinct().Count());
     }
 
     [Fact]
@@ -123,8 +150,8 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         var response = await ConfirmAsync(pnr, Body(totalAmount: 99m), key);
 
         Assert.Equal(HttpStatusCode.UnprocessableEntity, response.StatusCode);
-        Assert.Contains("Idempotency-Key", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
-        Assert.Equal(1, await OutboxCountAsync());
+        Assert.Contains("Idempotency-Key", await response.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(1, await KeyCountAsync());
     }
 
     [Fact]
@@ -133,8 +160,8 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         var response = await ConfirmAsync(NewPnr(), key: null);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Contains("Idempotency-Key", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
-        Assert.Equal(0, await OutboxCountAsync());
+        Assert.Contains("Idempotency-Key", await response.Content.ReadAsStringAsync(Ct));
+        Assert.Equal(0, await KeyCountAsync());
     }
 
     [Fact]
@@ -143,7 +170,7 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         var response = await ConfirmAsync(NewPnr(), key: new string('k', 201));
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Equal(0, await OutboxCountAsync());
+        Assert.Equal(0, await KeyCountAsync());
     }
 
     [Fact]
@@ -151,50 +178,24 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
     {
         var pnr = NewPnr();
         var key = NewKey();
+        HttpResponseMessage[] responses = [];
 
-        var responses = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => ConfirmAsync(pnr, key: key)));
+        var sent = await SentDuringAsync(async () =>
+            responses = await Task.WhenAll(Enumerable.Range(0, 12).Select(_ => ConfirmAsync(pnr, key: key))));
 
         Assert.All(responses, r => Assert.Equal(HttpStatusCode.Accepted, r.StatusCode));
-        var bodies = await Task.WhenAll(responses.Select(r => r.Content.ReadAsStringAsync()));
+        var bodies = await Task.WhenAll(responses.Select(r => r.Content.ReadAsStringAsync(Ct)));
         Assert.Single(bodies, b => (bool)JsonNode.Parse(b)!["isNew"]!);
-        Assert.Equal(1, await OutboxCountAsync());
+        Assert.Single(sent);
+        Assert.Equal(0L, await _db.ScalarAsync<long>("SELECT COUNT(*) FROM wolverine.wolverine_outgoing_envelopes"));
     }
 
     [Fact]
-    public async Task Currency_is_stored_in_upper_case()
+    public async Task Currency_is_published_in_upper_case()
     {
-        var pnr = NewPnr();
+        var sent = await SentDuringAsync(() => ConfirmAsync(NewPnr(), Body(currency: "omr")));
 
-        await ConfirmAsync(pnr, Body(currency: "omr"));
-
-        var body = await _db.ScalarAsync<string>("SELECT body FROM outbox_events");
-        Assert.Equal("OMR", CloudEvent.Parse(body!).ReadData<Contracts.BookingConfirmed>().Currency);
-    }
-
-    [Fact]
-    public async Task Accepted_event_is_published_to_the_booking_events_topic()
-    {
-        _api.Sns.FindTopicAsync("booking-events").Returns(new Topic { TopicArn = TopicArn });
-        var pnr = NewPnr();
-
-        await ConfirmAsync(pnr);
-
-        await Db.WaitUntilAsync(async () => await _db.ScalarAsync<long>("SELECT COUNT(*) FROM outbox_events WHERE sent_at IS NOT NULL") == 1,
-            TimeSpan.FromSeconds(10), "the relay publishes the event");
-        await _api.Sns.Received(1).PublishAsync(
-            Arg.Is<PublishRequest>(r => r.TopicArn == TopicArn && r.Message.Contains(pnr)), Arg.Any<CancellationToken>());
-    }
-
-    [Fact]
-    public async Task Booking_is_accepted_even_while_sns_is_down()
-    {
-        _api.Sns.FindTopicAsync(Arg.Any<string>())
-            .Returns(Task.FromException<Topic>(new AmazonSimpleNotificationServiceException("SNS is unavailable")));
-
-        var response = await ConfirmAsync(NewPnr());
-
-        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        Assert.Equal(1, await OutboxCountAsync());
+        Assert.Equal("OMR", CloudEventOf(Assert.Single(sent)).ReadData<BookingConfirmed>().Currency);
     }
 
     [Theory]
@@ -207,7 +208,7 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         var response = await ConfirmAsync(pnr);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Equal(0, await OutboxCountAsync());
+        Assert.Equal(0, await KeyCountAsync());
     }
 
     public static TheoryData<string, object> InvalidBodies => new()
@@ -229,7 +230,7 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         var response = await ConfirmAsync(NewPnr(), body);
 
         Assert.True(response.StatusCode == HttpStatusCode.BadRequest, reason);
-        Assert.Equal(0, await OutboxCountAsync());
+        Assert.Equal(0, await KeyCountAsync());
     }
 
     [Theory]
@@ -244,41 +245,51 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
             Headers = { { "Idempotency-Key", NewKey() } }
         };
 
-        var response = await _client.SendAsync(request, TestContext.Current.CancellationToken);
+        var response = await _client.SendAsync(request, Ct);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Equal(0, await OutboxCountAsync());
+        Assert.Equal(0, await KeyCountAsync());
     }
 
     [Fact]
-    public async Task Booking_is_refused_with_503_when_the_database_is_down()
+    public async Task Booking_is_refused_with_503_when_the_database_is_unavailable()
     {
-        await using var api = new BookingApi(PostgresFixture.UnreachableConnectionString);
-        using var client = api.CreateClient();
+        // The API is up; then its database stops taking connections.
+        var name = new NpgsqlConnectionStringBuilder(_db.ConnectionString).Database!;
+        await using var admin = await postgres.CreateDatabaseAsync();
+        await admin.ExecuteAsync($"ALTER DATABASE {name} ALLOW_CONNECTIONS false");
+        await admin.ExecuteAsync("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = @name", ("@name", name));
+        NpgsqlConnection.ClearAllPools();
 
-        var response = await PostAsync(client, $"/v1/bookings/{NewPnr()}/confirmation", Body());
+        try
+        {
+            var response = await ConfirmAsync(NewPnr());
 
-        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
-        Assert.Contains("retry", await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            Assert.Contains("retry", await response.Content.ReadAsStringAsync(Ct));
+        }
+        finally
+        {
+            await admin.ExecuteAsync($"ALTER DATABASE {name} ALLOW_CONNECTIONS true");
+        }
     }
 
-    /// <summary>The real API, on its own database, with SNS replaced by a stand-in.</summary>
     // --- Other events from the same service ---
 
     [Fact]
-    public async Task Cancelling_a_booking_saves_booking_cancelled_for_the_booking_events_topic()
+    public async Task Cancelling_a_booking_publishes_booking_cancelled_to_the_booking_events_topic()
     {
         var pnr = NewPnr();
+        HttpResponseMessage response = null!;
 
-        var response = await PostAsync(_client, $"/v1/bookings/{pnr}/cancellation",
-            new { bookingId = BookingId, reason = "Customer request" });
+        var sent = await SentDuringAsync(async () => response = await PostAsync(_client,
+            $"/v1/bookings/{pnr}/cancellation", new { bookingId = BookingId, reason = "Customer request" }));
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        var json = await JsonAsync(response);
-        Assert.Equal("booking.cancelled.v1", (string?)json["eventType"]);
-        Assert.Equal("booking-events", await _db.ScalarAsync<string>("SELECT topic FROM outbox_events WHERE id = @id", ("@id", (string)json["eventId"]!)));
-        var body = await _db.ScalarAsync<string>("SELECT body FROM outbox_events WHERE id = @id", ("@id", (string)json["eventId"]!));
-        Assert.Equal(pnr, CloudEvent.Parse(body!).ReadData<Contracts.BookingCancelled>().Pnr);
+        Assert.Equal("booking.cancelled.v1", (string?)(await JsonAsync(response))["eventType"]);
+        var envelope = Assert.Single(sent);
+        Assert.Equal("sns://booking-events", envelope.Destination!.ToString().TrimEnd('/'));
+        Assert.Equal(pnr, CloudEventOf(envelope).ReadData<BookingCancelled>().Pnr);
     }
 
     [Fact]
@@ -288,46 +299,42 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
             new { bookingId = BookingId, reason = "Customer request" }, key: null);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-        Assert.Equal(0, await OutboxCountAsync());
+        Assert.Equal(0, await KeyCountAsync());
     }
 
     [Fact]
-    public async Task Payment_status_check_is_scheduled_for_after_the_configured_delay()
+    public async Task Payment_status_check_is_scheduled_in_the_database_for_after_the_configured_delay()
     {
         var key = NewKey();
         var response = await PostAsync(_client, "/v1/payments/PAY-1001/status-check", new { pnr = "ABC123" }, key);
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
-        var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
+        var json = await JsonAsync(response);
         Assert.Equal("payment.status-check-due.v1", (string?)json["eventType"]);
         Assert.NotNull(json["dueAt"]);
+        // Wolverine keeps the scheduled event in its own table until it is due,
+        // wrapped as a "scheduled-envelope" because it is sent to SNS when due.
         Assert.Equal(1L, await _db.ScalarAsync<long>(
-            "SELECT COUNT(*) FROM outbox_events WHERE id = @id AND topic = 'payment-events' AND sent_at IS NULL " +
-            "AND EXTRACT(EPOCH FROM due_at - created_at) BETWEEN 599 AND 601", ("@id", (string)json["eventId"]!)));
+            "SELECT COUNT(*) FROM wolverine.wolverine_incoming_envelopes WHERE status = 'Scheduled' " +
+            "AND message_type = 'scheduled-envelope' " +
+            "AND position(convert_to('payment.status-check-due.v1', 'UTF8') in body) > 0 " +
+            "AND execution_time BETWEEN now() + interval '590 seconds' AND now() + interval '601 seconds'"));
 
         // A retry with the same key schedules nothing new.
         var again = await JsonAsync(await PostAsync(_client, "/v1/payments/PAY-1001/status-check", new { pnr = "ABC123" }, key));
         Assert.False((bool)again["isNew"]!);
-        Assert.Equal((string?)json["eventId"], (string?)again["eventId"]);
         Assert.Null(again["dueAt"]);
+        Assert.Equal(1L, await _db.ScalarAsync<long>("SELECT COUNT(*) FROM wolverine.wolverine_incoming_envelopes WHERE status = 'Scheduled'"));
     }
 
     private sealed class BookingApi(string connectionString) : WebApplicationFactory<Program>
     {
-        public IAmazonSimpleNotificationService Sns { get; } = Substitute.For<IAmazonSimpleNotificationService>();
-
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.UseEnvironment("Testing");
             builder.UseSetting("ConnectionStrings:Booking", connectionString);
             builder.UseSetting("Payments:StatusCheckDelay", "00:10:00");
-            builder.ConfigureTestServices(services =>
-            {
-                services.RemoveAll<IAmazonSimpleNotificationService>();
-                services.AddSingleton(Sns);
-                services.RemoveAll<IAmazonSQS>();
-                services.AddSingleton(Substitute.For<IAmazonSQS>());
-            });
+            builder.ConfigureTestServices(services => services.DisableAllExternalWolverineTransports());
         }
     }
 }

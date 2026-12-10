@@ -3,18 +3,13 @@ using Amazon.SimpleNotificationService;
 using Amazon.SimpleNotificationService.Model;
 using Amazon.SQS;
 using Amazon.SQS.Model;
-using Messaging.Consumers;
 using Microsoft.Extensions.Logging;
 
 namespace Messaging.Aws;
 
-/// <summary>
-/// A consumer's queue: its delivery settings and, per topic, the event types
-/// it receives from that topic.
-/// </summary>
+/// <summary>A consumer's queue and, per topic, the event types it receives from that topic.</summary>
 internal sealed record EventSubscription(
     string Queue,
-    ConsumerOptions Options,
     IReadOnlyDictionary<string, IReadOnlyList<string>> EventTypesByTopic);
 
 /// <summary>
@@ -26,18 +21,18 @@ internal sealed record EventSubscription(
 internal sealed class LocalAwsProvisioner(
     IAmazonSimpleNotificationService sns,
     IAmazonSQS sqs,
-    IEnumerable<EventSubscription> subscriptions,
+    MessagingBuilder messaging,
     ILogger<LocalAwsProvisioner> logger)
 {
-    public async Task ProvisionAsync(IEnumerable<string> publishedTopics, CancellationToken ct)
+    public async Task ProvisionAsync(CancellationToken ct)
     {
-        foreach (var topic in publishedTopics)
+        foreach (var topic in messaging.PublishedTopics)
         {
             await sns.CreateTopicAsync(topic, ct);
             logger.LogInformation("Topic {Topic} is ready", topic);
         }
 
-        foreach (var subscription in subscriptions)
+        if (messaging.Subscription is { } subscription)
         {
             await ProvisionQueueAsync(subscription, ct);
         }
@@ -68,12 +63,11 @@ internal sealed class LocalAwsProvisioner(
         var queueArn = await GetQueueArnAsync(queueUrl, ct);
         await sqs.SetQueueAttributesAsync(queueUrl, new Dictionary<string, string>
         {
-            [QueueAttributeName.VisibilityTimeout] = ((int)subscription.Options.VisibilityTimeout.TotalSeconds).ToString(),
             [QueueAttributeName.MessageRetentionPeriod] = ((int)Topology.MessageRetention.TotalSeconds).ToString(),
             [QueueAttributeName.RedrivePolicy] = JsonSerializer.Serialize(new
             {
                 deadLetterTargetArn = deadLetterArn,
-                maxReceiveCount = subscription.Options.MaxReceiveCount
+                maxReceiveCount = Topology.MaxReceiveCount
             }),
             [QueueAttributeName.Policy] = AllowTopicsToSend(queueArn, topicArns.Values)
         }, ct);

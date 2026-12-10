@@ -1,15 +1,16 @@
 using System.ComponentModel.DataAnnotations;
+using Booking.Api.Data;
 using Contracts;
-using Messaging.Outbox;
 using Microsoft.AspNetCore.Mvc;
-using System.Data.Common;
 
 namespace Booking.Api.Controllers;
 
 [ApiController]
 [Route("v1/bookings/{pnr}/cancellation")]
-public sealed class BookingCancellationsController(EventOutbox outbox, TimeProvider clock, ILogger<BookingCancellationsController> logger)
-    : ControllerBase
+public sealed class BookingCancellationsController(
+    IdempotentEvents events,
+    TimeProvider clock,
+    ILogger<BookingCancellationsController> logger) : ControllerBase
 {
     public sealed record CancelBookingRequest(
         Guid BookingId,
@@ -23,30 +24,15 @@ public sealed class BookingCancellationsController(EventOutbox outbox, TimeProvi
     [ProducesResponseType<EventAccepted>(StatusCodes.Status202Accepted)]
     [ProducesResponseType(StatusCodes.Status422UnprocessableEntity)]
     [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
-    public async Task<IActionResult> Cancel(
+    public Task<IActionResult> Cancel(
         [RegularExpression("^[A-Z0-9]{6}$")] string pnr,
-        [FromHeader(Name = Idempotency.Header), Required, StringLength(IdempotencyKey.MaxLength)] string idempotencyKey,
+        [FromHeader(Name = EventRequests.IdempotencyHeader), Required, StringLength(IdempotencyKey.MaxLength)] string idempotencyKey,
         CancelBookingRequest request,
         CancellationToken ct)
     {
-        var bookingCancelled = new BookingCancelled(
-            request.BookingId, pnr, request.Reason, clock.GetUtcNow());
+        var bookingCancelled = new BookingCancelled(request.BookingId, pnr, request.Reason, clock.GetUtcNow());
 
-        try
-        {
-            var (cloudEvent, isNew) = await outbox.RaiseAsync(bookingCancelled, ct,
-                idempotencyKey: IdempotencyKey.For(idempotencyKey, new { pnr, request }));
-            return Accepted(new EventAccepted(cloudEvent.Id, cloudEvent.Type, isNew, DueAt: null));
-        }
-        catch (IdempotencyKeyReusedException e)
-        {
-            return Idempotency.KeyReused(this, e);
-        }
-        catch (DbException e)
-        {
-            logger.LogError(e, "Could not save BookingCancelled for {Pnr}", pnr);
-            return Problem("The event could not be saved; retry the request.",
-                statusCode: StatusCodes.Status503ServiceUnavailable);
-        }
+        return EventRequests.AcceptAsync(this, events, logger, bookingCancelled,
+            IdempotencyKey.For(idempotencyKey, new { pnr, request }), ct);
     }
 }

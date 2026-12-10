@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A proof of concept for event-driven communication between .NET services on AWS,
 in an airline booking domain: the booking API saves each event to an outbox
-table, a relay publishes it to an SNS topic, and each consumer reads its own SQS
-queue with retries and a dead-letter queue.
+table (Wolverine's outbox), Wolverine publishes it to an SNS topic, and each
+consumer reads its own SQS queue with retries and a dead-letter queue.
 Everything runs locally: PostgreSQL and the AWS Emulator in Docker, the .NET apps from
 the IDE or `dotnet run`. No AWS account is used. The design should carry over to
 real AWS with configuration changes only.
@@ -38,12 +38,14 @@ apps after restarting the emulator: its keys and CA change on every start.
 
 Tests are xUnit v3 on Microsoft Testing Platform (`global.json` opts
 `dotnet test` into it, so filters are `--filter-class`, `--filter-method`, not
-`--filter`). They start their own `postgres:18-alpine` container (one per run, a fresh
-database per test class) and replace SNS/SQS with NSubstitute stand-ins, so
-they need Docker but not the AWS Emulator. `Messaging` exposes internals to the
-test projects (`InternalsVisibleTo`); the API tests link
-`tests/Messaging.Tests/PostgresFixture.cs`. Some tests wait out real delays
-(handler timeout, relay backoff), so a full run takes about a minute.
+`--filter`). `Messaging.Tests` needs nothing running (the AWS provisioner
+tests use NSubstitute stand-ins). `Booking.Api.Tests` starts its own
+`postgres:18-alpine` container (`PostgresFixture`, one per run, a fresh
+database per test class) and switches Wolverine's external transports off
+(`DisableAllExternalWolverineTransports`), so it needs Docker but not the AWS
+Emulator; Wolverine's tracking records what would be sent. `Messaging`
+exposes internals to the test projects (`InternalsVisibleTo`). A full run
+takes about a minute.
 
 ## Local infrastructure (`docker-compose.yml`)
 
@@ -81,73 +83,76 @@ management), so a `PackageReference` has no `Version`.
 | Project | Role |
 |---|---|
 | `Contracts` | Event records shared by every service; `[EventType]` sets each one's wire name. `Topics` holds the topic names. No dependencies. |
-| `Messaging` | Shared library, one folder (and namespace) per feature: `Outbox/` (outbox and relay), `Consumers/` (SQS consumer, handler map, per-consumer options, idempotency), `CloudEvents/`, `Aws/` (clients, emulator handling, local provisioning), `Sql/` (table scripts). At the root: `MessagingSetup` (registration, `MessagingSchema` for migrations) and `Topology` (settings shared by all services). It holds no topic or queue names. |
-| `Booking.Api` | Raises `BookingConfirmed` (`POST /v1/bookings/{pnr}/confirmation`) and `BookingCancelled` (`.../cancellation`) through the outbox, and schedules a delayed `PaymentStatusCheckDue` (`POST /v1/payments/{paymentRef}/status-check`) that it consumes itself, with slower retries. Stores no booking data. |
+| `Messaging` | Shared library over Wolverine, one folder (and namespace) per feature: `CloudEvents/` (`CloudEvent`, the Wolverine serializer and SNS/SQS mapper that put plain CloudEvents on the wire), `Consumers/` (`ConsumerOptions`), `Aws/` (clients, emulator handling, local provisioning). At the root: `MessagingSetup.AddMessaging` (the one Wolverine setup), `MessagingBuilder` (what a service publishes and consumes) and `Topology` (settings shared by all services). It holds no topic or queue names. |
+| `Booking.Api` | Raises `BookingConfirmed` (`POST /v1/bookings/{pnr}/confirmation`) and `BookingCancelled` (`.../cancellation`) through Wolverine's EF Core outbox, and schedules a delayed `PaymentStatusCheckDue` (`POST /v1/payments/{paymentRef}/status-check`) that it consumes itself, with slower retries. Its `BookingDbContext` holds only `idempotency_keys`. |
 | `Notifications.Worker` | Consumer standing in for the itinerary sender: both booking events on one queue. Logs only. |
 | `Reporting.Worker` | Consumer standing in for reporting: both booking events on one queue. Logs only; has the failure demo switch. |
 
-Dependencies are production-safe on purpose: the official AWS SDK (SNS, SQS),
-Npgsql with plain SQL, and Microsoft.Extensions. Wolverine was tried
-first and dropped; see "Findings" below.
+Messaging runs on Wolverine 6.68.1 (`WolverineFx`, `.Postgresql`,
+`.AmazonSns`, `.AmazonSqs`, `.EntityFrameworkCore`, `.RuntimeCompilation`)
+with the official AWS SDK and Npgsql underneath. The `postgres-db` branch has
+the same POC with a hand-written outbox and consumer instead (no Wolverine);
+report section 6.7 compares them.
 
 ### Producer: outbox (no data loss once the API returns 202)
 
-- `EventOutbox.RaiseAsync` inserts the CloudEvent into `outbox_events` and
-  returns; the API answers 202 even while SNS is down. Only a database failure
-  returns 503 (nothing saved, the caller retries). A real service passes its own
-  transaction so the event commits with its business change: any
-  `NpgsqlTransaction`, directly or from EF Core
-  (`Database.CurrentTransaction.GetDbTransaction()`). Tests cover EF Core 10
-  with `Npgsql.EntityFrameworkCore.PostgreSQL` 10.x (EF Core 10; its 11.x needs
-  EF Core 11).
-- `RaiseAsync(..., delay:)` saves the event with a later `due_at`; the relay
-  publishes it once due (up to one 5 s poll later). The wait lives in PostgreSQL, so
-  it survives restarts and has no 15-minute SQS limit. Used for the payment
-  status check.
-- Every event gets a new UUIDv7 ID (a booking is confirmed, changed and
-  cancelled many times). Retries are recognised by the client's
-  `Idempotency-Key` header, which every POST requires: `RaiseAsync(...,
-  idempotencyKey: IdempotencyKey.For(key, request))` stores the key and a
-  SHA-256 of the request with the row (unique per event type and key). The
-  same key again returns the first event (`"isNew": false`); the same key with
-  a different request throws `IdempotencyKeyReusedException` (API: 422). Keys
-  live as long as the row (7 days after publishing). A republished event
-  keeps its ID.
-- `OutboxRelay` publishes pending rows (`FOR UPDATE SKIP LOCKED`, safe with
-  several instances), retrying each with backoff 1, 2, 4 ... capped at 60 s,
-  forever; an event unpublished 5 minutes after it was due is logged as an
-  error (alert hook). Sent rows are deleted after 7 days.
-- Schema changes to `outbox_events` need a migration on existing databases:
-  the scripts are `CREATE TABLE IF NOT EXISTS` only (`due_at` was added this
-  way).
+- `IdempotentEvents.RaiseAsync` (Booking.Api) adds the idempotency key row,
+  calls `IDbContextOutbox<BookingDbContext>.PublishAsync` and
+  `SaveChangesAndFlushMessagesAsync`: key and event commit in one
+  transaction, then Wolverine sends to SNS. The API answers 202 even while SNS
+  is down (Wolverine retries from `wolverine_outgoing_envelopes`). Only a
+  database failure returns 503 (nothing saved, the caller retries).
+  `BookingDbContext` calls `MapWolverineEnvelopeStorage`, and
+  `UseEntityFrameworkCoreTransactions` is set through `MessagingBuilder.Wolverine(...)`.
+- Delayed events: `PublishAsync(e, new DeliveryOptions { ScheduleDelay = ... })`.
+  Wolverine keeps them in `wolverine_incoming_envelopes` (status
+  `Scheduled`) and sends them when due, so the wait survives restarts and has
+  no 15-minute SQS limit. Used for the payment status check.
+- Every event gets a new UUIDv7 ID (`EnvelopeIdGeneration.GuidV7`); the
+  envelope ID is the CloudEvent `id`. Retries are recognised by the client's
+  `Idempotency-Key` header, which every POST requires: `idempotency_keys`
+  stores the key and a SHA-256 of the request (primary key: event type and
+  key). The same key again raises nothing (`"isNew": false`); the same key with
+  a different request gets 422. Parallel requests with one key: the losers hit
+  the primary key, roll back (no event) and answer from the winner's row.
+  `IdempotencyKeyCleanup` deletes keys after 7 days.
+- Wolverine creates its tables (schema `wolverine`) at startup except in
+  Production, where the deployment's migration step must (`resources setup`).
+  `idempotency_keys` is created by Booking.Api in Development
+  (`BookingDbContext.CreateTablesSql`).
 
 ### Consumers: retry, dead-letter queue, idempotency
 
 - One queue per service for every event type it handles:
-  `AddEventConsumer(queue, h => h.Handle<TEvent, THandler>(topic)...)`.
-  `EventConsumer` sends each message to the handler for its `type`, and the
-  provisioner subscribes the queue once per topic, filtered to those types.
-- `EventConsumer` long-polls its queue and deletes a message only after the
-  handler succeeds. On failure it sets the message's visibility to a doubling
-  wait; on the last delivery SQS redrive moves the original message to
-  `<queue>-dlq`. `ConsumerOptions` (per consumer, checked at startup) sets this:
-  defaults 4, 8, 16, 32 s, `MaxReceiveCount` 5 (about 60 s in total), 10 s
-  handler timeout, 30 s visibility timeout. The payment check uses 1-minute
-  first retry and 6 deliveries in production (configuration). Malformed
-  messages (bad JSON, missing required field, type without a handler) take the
-  same path. Replay: `aws sqs start-message-move-task --source-arn <dlq arn>`.
-- `processed_events` (consumer's own database) holds handled event IDs with a
-  short lease while handling, so duplicates and parallel deliveries are handled
-  once. A crash between handling and marking means one more handling
-  (at-least-once). IDs are kept 15 days, longer than SQS keeps any message.
+  `AddMessaging("Db", m => m.Consume(queue, e => e.Receive<TEvent>(topic)...))`.
+  Handlers are plain Wolverine handlers in the app (`XxxHandler.Handle(TEvent,
+  Envelope)`), found by convention. `MessagingBuilder` allows one queue per
+  service, because Wolverine's retry policy is set once per service.
+- Durable inbox: the listener saves each message to
+  `wolverine_incoming_envelopes` and then deletes it from SQS; duplicates (same
+  envelope ID) are dropped. Handled IDs are kept 15 days
+  (`KeepAfterMessageHandling`), longer than SQS keeps any message.
+- On failure Wolverine retries from its inbox: `ScheduleRetry(4, 8, 16, 32 s)`
+  then `MoveToErrorQueue` to `<queue>-dlq` (`ConsumerOptions`: `MaxAttempts`
+  5, `FirstRetryDelay` 4 s doubling, `HandlerTimeout` 10 s). Each retry can
+  start up to ~5 s late (Wolverine's scheduled-message poll), so the DLQ is
+  reached after ~77 s, not 60. The payment check uses a 1-minute first retry
+  and 6 attempts in production (configuration). The queue's SQS redrive
+  (`Topology.MaxReceiveCount` 10) is only a safety net.
+- The dead-letter copy is the original CloudEvent body (the DLQ endpoint uses
+  our mapper; Wolverine's default writes its binary envelope there) with
+  `exception-type`, `exception-message` and `failed-at` attributes. Replay:
+  `aws sqs start-message-move-task --source-arn <dlq arn>`. Wolverine records a
+  dead-lettered event as handled, so the mapper gives a replayed copy (it has
+  `failed-at`) its own inbox ID, derived from the event ID and `failed-at`;
+  without this the replay is silently dropped as a duplicate.
+- Malformed messages: the mapper never throws. A body that is not a
+  CloudEvent gets type `unreadable` (no handler, so `UnknownMessageBehavior.
+  DeadLetterQueue`); data missing a required field fails deserialization. Both
+  go to the DLQ unchanged and are deleted from the queue.
 - Order is not guaranteed, and the POC does not handle it (out of scope).
   Events carry IDs and key facts; a consumer that needs the latest state
-  fetches it from the owning service, as the target design says. A
-  per-booking version with a stale-event check was tried and removed.
-- If the consumer's database is down, the consumer pauses receiving until it
-  answers (checked every 5 s), so waiting messages keep their deliveries
-  instead of ending in the DLQ. Only a message received as the outage starts
-  uses one delivery.
+  fetches it from the owning service, as the target design says.
 - Event data must contain every required field (`RespectRequiredConstructor
   Parameters`, `RespectNullableAnnotations`); unknown fields are ignored, so new
   optional fields are backward compatible.
@@ -155,7 +160,11 @@ first and dropped; see "Findings" below.
 ### Wire format and topology
 
 - CloudEvents 1.0 JSON (`id`, `type` such as `booking.confirmed.v1`, `source`,
-  `time`, `data` in camelCase), SNS raw delivery.
+  `time`, `data` in camelCase), SNS raw delivery, no Wolverine headers.
+  `CloudEventSerializer` writes the whole document as the envelope body, so
+  Wolverine stores exactly the wire body in its outbox; Wolverine's own
+  `InteropWithCloudEvents` fails on envelopes reloaded from the outbox (W1,
+  still in 6.68.1) and writes `"source": null`.
 - Topics `booking-events` and `payment-events` (`Contracts.Topics`); queues
   `notifications-booking-events`, `reporting-booking-events` and
   `booking-payment-status-checks` (each app's `Program`), each with `-dlq`. Queues and DLQs keep messages
@@ -163,9 +172,12 @@ first and dropped; see "Findings" below.
   body's `type` and has an SNS redrive policy to the same DLQ, so a DLQ holds
   both events SNS could not deliver and events the consumer could not handle.
   Topics cannot have a DLQ; the outbox covers failed publishes.
-- Each consumer owns its queue, DLQ and subscription. In Development with
-  `Aws:AutoProvision`, `LocalAwsProvisioner` creates them at startup (and each
-  app runs its SQL scripts); on real AWS Terraform and the migration step do.
+- Each consumer owns its queue, DLQ and subscription. With
+  `Aws:AutoProvision` (Development), `LocalAwsProvisioner` creates them at
+  startup, with filter policies, queue policies and retention Wolverine's own
+  provisioning does not set; on real AWS Terraform does. Wolverine never
+  provisions SQS; locally it may create SNS topics only because the emulator
+  cannot page `ListTopics`.
   Leave `Aws:ServiceUrl`/`EmulatorDirectory` unset there to use the default
   credential chain.
 
@@ -181,41 +193,37 @@ Payment check: set `Payments:UnknownStatusRefPrefix` to `UNK` in
 `UNK-0001`. In Development it is due after 20 s, retried after 5, 10 and 20 s,
 then dead-lettered to `booking-payment-status-checks-dlq`.
 
-### Findings (verified live, 11 scenarios)
+### Findings (verified live on this branch, Wolverine 6.68.1)
 
-All pass: fan-out; one consumer down; broker paused (202 in ~0.4 s, delivered
-5 s after recovery); retry backoff to the DLQ in ~61 s and replay; duplicate
-delivery and republish dropped; malformed messages to the DLQ; SNS filter drops
-other types; 12 parallel calls per PNR give one event; database down gives 503;
-emulator restart with events waiting in the outbox; consumer database down
-for 100 s (consumers paused, nothing in the DLQ, all handled after recovery).
+All pass: fan-out of confirmation and cancellation; same key gives
+`isNew:false`, different request 422; 12 parallel calls with one key give one
+event; duplicate delivery dropped by the inbox; malformed messages (not JSON,
+missing field, unknown type) to the DLQ and off the queue; failure demo to the
+DLQ in ~77 s as the original CloudEvent, then replayed and handled; payment
+check handled when due, unknown status dead-lettered; broker paused (202) and
+the API killed with an event and a delayed check waiting, both sent after
+restart (~70 s: Wolverine waits for two missed health checks of the dead
+node); booking database down gives 503; reporting database down for 85 s
+(worker paused, events stayed in SQS, DLQ empty, all handled after); workers
+never receive payment events. Report section 6.7 has the details.
 
-Re-run after the reusability changes (live): confirmation and cancellation on
-each worker's one queue; delayed check published ~5 s after due; unknown
-payment status and the Reporting failure demo each dead-lettered with their own
-retry timings, both replayed; a delayed event survived an API restart; workers
-never receive payment events.
-
-On PostgreSQL 18 (this branch, live): the same scenarios plus 36 parallel
-calls for 3 PNRs (one event each), reporting database unreachable for ~75 s
-(paused, nothing in the DLQ, all handled after), whole database down (503),
-and a delayed event across an API restart. See report section 6.6.
-
-Why not Wolverine 6.68 (tried first): its CloudEvents writer dead-lettered
-events reloaded from the outbox; unreadable messages were copied to the DLQ but
-never deleted (endless loop); its dead-letter replay does not re-send published
-events; rolled-back requests left outbox rows that were published on restart;
-and the SQS receipt handle is internal, so per-attempt backoff is not possible.
+Wolverine problems worked around (keep these when upgrading; covered by
+`CloudEventWireTests`): W1 its CloudEvents mapper fails on envelopes reloaded
+from the outbox; W6 dead letters are written in Wolverine's binary format
+unless the DLQ endpoint uses our mapper; W7 a replayed dead letter is dropped
+as a duplicate unless it gets its own inbox ID; its default
+`wolverine-dead-letter-queue` is used unless renamed.
 
 AWS Emulator gaps: SNS `ListTopics` paging fails ("Invalid parameter:
-NextToken"), so locally topic ARNs come from `CreateTopic`.
+NextToken"), so locally Wolverine creates topics (`AutoProvision`) to get
+their ARNs.
 
 ### Still to build
 
 - OpenTelemetry: one trace from the API call to each consumer.
 - For production (outside this code):
   - CloudWatch alarms on DLQ depth (`ApproximateNumberOfMessagesVisible` > 0)
-    and on the relay's "still unpublished" error. Without the DLQ alarm, dead
+    and on the age of rows in `wolverine_outgoing_envelopes`. Without the DLQ alarm, dead
     letters expire unseen after 14 days: the one remaining way to lose events.
   - Multi-AZ Aurora PostgreSQL with backups: unpublished events live in the outbox.
   - IAM: the API may only publish to its topic; each worker may only read
@@ -228,7 +236,7 @@ NextToken"), so locally topic ARNs come from `CreateTopic`.
 - .NET 10 (`net10.0`), nullable and implicit usings on (set once in
   `Directory.Build.props`), `Program` class with `Main` (not top-level
   statements).
-- Folders match namespaces (`Messaging.Outbox`, `Messaging.Aws`, ...).
+- Folders match namespaces (`Messaging.CloudEvents`, `Messaging.Aws`, ...).
 - Add a package version to `Directory.Packages.props`, not to a `.csproj`.
 - 4-space indentation, UTF-8, final newline (`.editorconfig`).
 - Solution file is `.slnx`.
