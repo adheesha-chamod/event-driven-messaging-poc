@@ -17,18 +17,22 @@ in a way that is ready for production: no event is lost, failures are retried
 and then set aside for replay, duplicates are handled once, and one slow or
 failed consumer never affects the others or the caller.
 
-**What was built.** A booking API that raises a "booking confirmed" event, and
-two worker services that receive it. Events go through a transactional
+**What was built.** A booking API that raises "booking confirmed" and
+"booking cancelled" events, and two worker services that receive both on one
+queue each. The API also schedules a delayed payment status check that it
+handles itself. Events go through a transactional
 outbox, an Amazon SNS topic and one Amazon SQS queue per consumer, each with a
 dead-letter queue (DLQ). Everything ran locally against an AWS emulator and
 MySQL.
 
 **Result.** All success criteria were met.
 
-- **12 scenarios** were run live and all passed, including a broker
+- **18 scenarios** were run live and all passed, including a broker
   outage, a consumer outage, a database outage, malformed messages, duplicate
-  and parallel requests, and replay from the DLQ.
-- **107 automated tests** cover the same behaviour and all pass.
+  and parallel requests, replay from the DLQ, several event types on one
+  queue, and delayed events.
+- **136 automated tests** cover the same behaviour and all pass, including
+  the outbox inside an EF Core 10 transaction.
 - **Cost** is low: about **$5 a month at 1 million events**, and about
   **$42 a month at 10 million**, at AWS list prices (section 10).
 
@@ -195,21 +199,30 @@ Run by hand against the running services, emulator and MySQL.
 | 10 | API database down | API answers 503 (nothing saved, caller retries) | As expected; normal again once MySQL returned | Pass |
 | 11 | Emulator restarted with events waiting in the outbox | Events delivered after restart, none lost | Both waiting events delivered | Pass |
 | 12 | Consumer database down for 100 s (longer than the retry window) | Consumer pauses; no message used up or sent to the DLQ; all handled after recovery | Paused, DLQs empty, all 3 events handled once | Pass |
+| 13 | Cancel a booking (second event type on the same topic) | Both consumers handle it on the queue they use for confirmations | As expected | Pass |
+| 14 | Schedule a payment status check, due 20 s later | Not published before it is due; handled once after | Published 24.9 s after the request (relay polls every 5 s) | Pass |
+| 15 | Payment status stays unknown | Retried with the payment queue's own waits (5, 10, 20 s, 4 deliveries), then DLQ | As expected; in the DLQ about 37 s after it was due (5 + 10 + 20 s of waits) | Pass |
+| 16 | Scenario 5 again, at the same time as 15 | Reporting keeps its own waits (4, 8, 16, 32 s, 5 deliveries) | As expected | Pass |
+| 17 | Replay both DLQs after fixing the causes | Both handled once | As expected | Pass |
+| 18 | API stopped while a delayed check waits; restarted after it is due | Check still published and handled | Published and handled within seconds of the restart | Pass |
 
-> Scenario 12 was added after a gap was found (section 8.1).
+> Scenario 12 was added after a gap was found (section 8.1). Scenarios 13–18
+> were added with the changes for reuse across services (section 8.5). The
+> workers never received a payment event (the subscription filters held).
 
 ### 5.2 Automated tests
 
-**107 tests, all passing** (about 68 s for a full run). They start their own
+**136 tests, all passing** (about 76 s for a full run). They start their own
 MySQL container and replace SNS and SQS with test doubles.
 
 | Area | Examples of what is covered |
 |---|---|
 | Event format | Reference UUID v5 values, round trip, every malformed case, unknown fields ignored, non-ASCII text |
-| Retry rules | Each backoff delay, total one minute, retention outlives every message |
-| Outbox and relay | Saving, repeat and parallel saves, rollback and commit, SNS failure then recovery, clean-up by age, database down |
-| Consumer | Success, duplicate, failure at every delivery, handler timeout, malformed messages, wrong event type, in-progress and crashed deliveries, database outage |
-| Booking API | 202, repeat and parallel calls, validation, SNS down, database down |
+| Retry rules | Each backoff delay, total one minute, per-consumer settings, settings SQS cannot apply rejected at startup, retention outlives every message |
+| Outbox and relay | Saving, repeat and parallel saves, rollback and commit (MySqlConnector, and EF Core 10 with Oracle's provider), delayed events, SNS failure then recovery, clean-up by age, database down |
+| Consumer | Success, several event types on one queue, duplicate, failure at every delivery, handler timeout, malformed messages, type without a handler, in-progress and crashed deliveries, database outage |
+| Local setup | One subscription per topic with its type filter; queue policy allows every topic the queue reads |
+| Booking API | 202, repeat and parallel calls, validation, SNS down, database down, cancellation, scheduled payment check |
 
 ---
 
@@ -227,8 +240,8 @@ methods, and Wolverine does the rest:
 | Message handlers | Finds handler methods by convention and generates the code that calls them. Can also act as an in-process mediator. | `IEventHandler<T>` and a small `EventConsumer` |
 | Transports | Sends and receives messages over brokers such as AWS SNS and SQS, RabbitMQ, Azure Service Bus and Kafka, behind one API. | Official AWS SDK for SNS and SQS |
 | Transactional outbox and inbox | Saves outgoing messages in the service's database in the same transaction as the business change, then sends them; records received messages. | `EventOutbox`, `OutboxRelay` and `processed_events` (plain SQL) |
-| Error handling policies | Retries, delayed retries, requeue and moving to a dead-letter queue, set per exception type. | SQS visibility backoff (4, 8, 16, 32 s) and SQS redrive to the DLQ |
-| Scheduled messages | Sends a message at a later time. | SQS delay (up to 15 min); EventBridge Scheduler for longer (section 9.2, G3) |
+| Error handling policies | Retries, delayed retries, requeue and moving to a dead-letter queue, set per exception type. | SQS visibility backoff (by default 4, 8, 16, 32 s; set per consumer) and SQS redrive to the DLQ |
+| Scheduled messages | Sends a message at a later time. | Delayed events in the outbox: saved with a due time, published when due, no upper limit |
 | Message formats | Serializes messages, including a CloudEvents envelope. | `CloudEvent` class |
 
 So Wolverine would have covered most of this POC with configuration instead
@@ -372,7 +385,7 @@ They may be fixed under other titles, so only a re-test can confirm it.
 
 Do not use Wolverine for the event bus. W1 and W4 alone break "no lost events"
 and "no events for rolled-back changes", and W5 rules out the agreed retry
-timing. The replacement is the official AWS SDK with plain SQL: about 1,350
+timing. The replacement is the official AWS SDK with plain SQL: about 1,500
 lines of shared code (comments included), covered by tests, with no
 third-party framework risk.
 
@@ -434,6 +447,13 @@ and re-test a newer version against scenarios 3, 5, 6, 7 and 11 first.
 | 8.2 | Queues kept messages for only 4 days (the SQS default<sup>[[19]](#appendix-c-sources)</sup>), so a consumer down for longer would lose events. | Queues now keep messages for 14 days, the SQS maximum, the same as the DLQs. | Queue settings checked live |
 | 8.3 | An event with an invalid `time`, or an empty `id` or `type`, was not rejected the same way as other malformed events. | Now rejected as malformed: retried, then sent to the DLQ. | Automated tests |
 | 8.4 | A publish timeout was logged as "task was canceled", which hides the cause. | Now logged as "SNS did not answer within 5 seconds". | Scenario 3 re-run |
+| 8.5 | The library was shaped for this POC only. Checked against the target architecture, it lacked: (a) the outbox accepted only a MySqlConnector transaction, so it could not join an EF Core 10 transaction (Oracle's provider uses the MySql.Data driver; the same mismatch as Wolverine's W4); (b) one event type per queue, while a service such as reporting receives several; (c) no delayed events for the payment status check; (d) one fixed retry timing for every consumer; (e) topic and queue names inside the shared library. | (a) The outbox takes any `DbTransaction`. (b) One queue per service with a handler per event type, and one filtered subscription per topic. (c) `RaiseAsync(..., delay)` stores a due time in the outbox. (d) Retry settings per consumer, checked at startup. (e) Each service owns its names. The table scripts are also public, for a service's own migrations. **Breaking:** the outbox table gained a `due_at` column, so existing databases need a migration. | Scenarios 13–18; automated tests, including EF Core 10 commit and rollback |
+
+Not built, because nothing in the target architecture needs it: support for
+other brokers or databases, sagas, a schema registry, or a package feed for the
+library (a project reference is enough until a second repository uses it).
+Reference-data cache refresh on every instance (G2) is better served by short
+cache lifetimes than by adding broadcast to the library.
 
 ---
 
@@ -459,7 +479,7 @@ different AWS service, but each needs a decision or a small addition.
 |---|---|---|---|
 | G1 | **Order of events for one booking** (held, confirmed, changed, cancelled) | Standard queues do not keep order. | Add a version number per booking to each event; consumers ignore anything older than what they have seen. Use FIFO only for a consumer that cannot do this. |
 | G2 | **"Every service refreshes its cache" on reference-data changes** | A queue delivers each message to **one** instance of a service, not all of them. | Use short cache lifetimes, or a broadcast channel for cache clean-up. |
-| G3 | **Delayed checks** (for example a payment status check minutes later, with growing delays) | SQS delays are limited to 15 minutes.<sup>[[17]](#appendix-c-sources)</sup> | Up to 15 min: SQS delay. Longer: EventBridge Scheduler.<sup>[[18]](#appendix-c-sources)</sup> |
+| G3 | **Delayed checks** (for example a payment status check minutes later, with growing delays) | **Covered** (section 8.5). SQS delays are limited to 15 minutes,<sup>[[17]](#appendix-c-sources)</sup> so the delay is kept in the outbox instead, with no limit. Accuracy is about 5 s (the relay's poll). | For a very large number of far-future timers, EventBridge Scheduler<sup>[[18]](#appendix-c-sources)</sup> remains an option. |
 | G4 | **Alert when an event fails** | No alarms yet. | CloudWatch alarms on DLQ depth, on the age of the oldest message, and on the relay's "still unpublished" error. Without the DLQ alarm, failed events expire unseen after 14 days: the **one remaining way to lose events**. |
 | G5 | **Recovery targets and a standby region** | SNS and SQS are regional. | Keep the outbox in the replicated database: after a failover, the standby relay publishes whatever was not sent. Agree how in-flight queue messages are treated. |
 | G6 | **Events carry only IDs and key facts** (never card data or tokens) | Followed by the POC event, but not enforced. | Add it to the event review checklist and to contract tests. |
@@ -545,7 +565,8 @@ for a broker) is not in these figures and widens the gap further.
    a specific consumer needs strict order.
 4. **Set up alarms before go-live** (G4): DLQ depth above zero, oldest message
    age, and the relay's "still unpublished" error.
-5. **Use EventBridge Scheduler for delays over 15 minutes** (G3).
+5. **Use the outbox's delayed events for scheduled checks** (G3); no extra
+   AWS service is needed.
 6. **Keep EventBridge as the upgrade path** if replay of past events or
    cross-account routing becomes a requirement.
 
@@ -565,12 +586,13 @@ for a broker) is not in these figures and widens the gap further.
 
 | # | Step | Size |
 |---|---|---|
-| 1 | **Run the POC against a real AWS sandbox account**, repeating scenarios 1–12 and a short load test. | 1–2 days |
+| 1 | **Run the POC against a real AWS sandbox account**, repeating scenarios 1–18 and a short load test. | 1–2 days |
 | 2 | Terraform module for a topic, and for a consumer's queue, DLQ, subscription, policy and alarms. | 2–3 days |
 | 3 | Add OpenTelemetry tracing across the outbox, SNS, SQS and consumers. | 1–2 days |
 | 4 | Add a per-booking version to events, and 409 for conflicting repeats. | 1 day |
 | 5 | JSON Schema and contract tests per event type. | 1–2 days |
 | 6 | DLQ replay runbook for operations. | 0.5 day |
+| 7 | Migration for the outbox's new `due_at` column in each service that raises events (`MessagingSchema` gives the scripts). | 0.5 day |
 
 ---
 

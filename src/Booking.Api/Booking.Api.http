@@ -46,3 +46,30 @@ Content-Type: application/json
   "currency": "X",
   "passengerCount": 0
 }
+
+### Cancel a booking: raises BookingCancelled (both workers, same queues)
+POST {{Booking.Api_HostAddress}}/v1/bookings/{{pnr}}/cancellation
+Content-Type: application/json
+
+{
+  "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+  "reason": "Customer request"
+}
+
+### Schedule a payment status check: published after Payments:StatusCheckDelay
+### (20 s in Development) and handled by the booking API itself
+POST {{Booking.Api_HostAddress}}/v1/payments/PAY-1001/status-check
+Content-Type: application/json
+
+{
+  "pnr": "{{pnr}}"
+}
+
+### Payment check demo: with "Payments:UnknownStatusRefPrefix": "UNK", the check
+### is retried after 5, 10 and 20 seconds, then goes to booking-payment-status-checks-dlq
+POST {{Booking.Api_HostAddress}}/v1/payments/UNK-0001/status-check
+Content-Type: application/json
+
+{
+  "pnr": "{{pnr}}"
+}

@@ -89,6 +89,11 @@ What to expect:
   `"isNew": false`, and the workers log nothing new.
 - An invalid request (for example a PNR that isn't 6 upper-case letters or
   digits) returns **400**.
+- Cancelling the booking (`POST /v1/bookings/ABC123/cancellation`, in the
+  `.http` file) reaches both workers on the same queues as the confirmation.
+- Scheduling a payment status check (`POST /v1/payments/PAY-1001/status-check`)
+  returns its `dueAt`. The booking API handles it about 20 seconds later (5
+  minutes outside Development).
 
 ### Try a failure
 
@@ -106,6 +111,12 @@ What to expect:
    ```
 
    The Reporting worker now records the sale.
+
+The payment status check fails the same way: set
+`"UnknownStatusRefPrefix": "UNK"` in
+`src/Booking.Api/appsettings.Development.json` and schedule a check for
+`UNK-0001`. It is retried after 5, 10 and 20 seconds (its own settings), then
+moved to `booking-payment-status-checks-dlq`.
 
 ### Use the AWS CLI with the emulator
 
@@ -156,8 +167,8 @@ because some tests wait out real retry delays and timeouts.
 
 | Project | Covers |
 |---|---|
-| `tests/Messaging.Tests` | Event format and IDs, retry timing, saving and publishing events (including SNS outages), and receiving events (success, duplicates, failures and retries, malformed messages, timeouts, database outages) |
-| `tests/Booking.Api.Tests` | The booking confirmation endpoint: accepted requests, repeated and parallel requests, validation errors, SNS down, database down |
+| `tests/Messaging.Tests` | Event format and IDs, retry settings and their checks, saving and publishing events (including SNS outages, delayed events, and EF Core 10 transactions with Oracle's MySQL provider), receiving events (several types on one queue, success, duplicates, failures and retries, malformed messages, timeouts, database outages), and local queue setup |
+| `tests/Booking.Api.Tests` | The booking API: confirmation (accepted, repeated and parallel requests, validation errors, SNS down, database down), cancellation, and scheduling a payment status check |
 
 ## Stop and clean up
 

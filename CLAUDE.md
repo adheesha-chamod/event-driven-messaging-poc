@@ -76,11 +76,11 @@ management), so a `PackageReference` has no `Version`.
 
 | Project | Role |
 |---|---|
-| `Contracts` | Event records shared by every service; `[EventType]` sets each one's wire name. No dependencies. |
-| `Messaging` | Shared library, one folder (and namespace) per feature: `Outbox/` (outbox and relay), `Consumers/` (SQS consumer, idempotency), `CloudEvents/`, `Aws/` (clients, emulator handling, local provisioning), `Sql/` (table scripts). `MessagingSetup` (registration) and `Topology` (names and settings) are the entry points at the root. |
-| `Booking.Api` | `POST /v1/bookings/{pnr}/confirmation` raises `BookingConfirmed` through the outbox. Stores no booking data. |
-| `Notifications.Worker` | Consumer standing in for the itinerary sender. Logs only. |
-| `Reporting.Worker` | Consumer standing in for reporting. Logs only; has the failure demo switch. |
+| `Contracts` | Event records shared by every service; `[EventType]` sets each one's wire name. `Topics` holds the topic names. No dependencies. |
+| `Messaging` | Shared library, one folder (and namespace) per feature: `Outbox/` (outbox and relay), `Consumers/` (SQS consumer, handler map, per-consumer options, idempotency), `CloudEvents/`, `Aws/` (clients, emulator handling, local provisioning), `Sql/` (table scripts). At the root: `MessagingSetup` (registration, `MessagingSchema` for migrations) and `Topology` (settings shared by all services). It holds no topic or queue names. |
+| `Booking.Api` | Raises `BookingConfirmed` (`POST /v1/bookings/{pnr}/confirmation`) and `BookingCancelled` (`.../cancellation`) through the outbox, and schedules a delayed `PaymentStatusCheckDue` (`POST /v1/payments/{paymentRef}/status-check`) that it consumes itself, with slower retries. Stores no booking data. |
+| `Notifications.Worker` | Consumer standing in for the itinerary sender: both booking events on one queue. Logs only. |
+| `Reporting.Worker` | Consumer standing in for reporting: both booking events on one queue. Logs only; has the failure demo switch. |
 
 Dependencies are production-safe on purpose: the official AWS SDK (SNS, SQS),
 `MySqlConnector` with plain SQL, and Microsoft.Extensions. Wolverine was tried
@@ -91,22 +91,39 @@ first and dropped; see "Findings" below.
 - `EventOutbox.RaiseAsync` inserts the CloudEvent into `outbox_events` and
   returns; the API answers 202 even while SNS is down. Only a MySQL failure
   returns 503 (nothing saved, the caller retries). A real service passes its own
-  `MySqlTransaction` so the event commits with its business change.
+  transaction so the event commits with its business change: any
+  `DbTransaction`, from MySqlConnector or from EF Core
+  (`Database.CurrentTransaction.GetDbTransaction()`). Tests cover EF Core 10
+  with Oracle's `MySql.EntityFrameworkCore` (MySql.Data driver).
+- `RaiseAsync(..., delay:)` saves the event with a later `due_at`; the relay
+  publishes it once due (up to one 5 s poll later). The wait lives in MySQL, so
+  it survives restarts and has no 15-minute SQS limit. Used for the payment
+  status check.
 - The event ID is a UUIDv5 of type + business key (the PNR), so a repeated call
   saves nothing new (`INSERT IGNORE`) and a republished event keeps its ID.
 - `OutboxRelay` publishes pending rows (`FOR UPDATE SKIP LOCKED`, safe with
   several instances), retrying each with backoff 1, 2, 4 ... capped at 60 s,
-  forever; an event unpublished after 5 minutes is logged as an error (alert
-  hook). Sent rows are deleted after 7 days.
+  forever; an event unpublished 5 minutes after it was due is logged as an
+  error (alert hook). Sent rows are deleted after 7 days.
+- Schema changes to `outbox_events` need a migration on existing databases:
+  the scripts are `CREATE TABLE IF NOT EXISTS` only (`due_at` was added this
+  way).
 
 ### Consumers: retry, dead-letter queue, idempotency
 
+- One queue per service for every event type it handles:
+  `AddEventConsumer(queue, h => h.Handle<TEvent, THandler>(topic)...)`.
+  `EventConsumer` sends each message to the handler for its `type`, and the
+  provisioner subscribes the queue once per topic, filtered to those types.
 - `EventConsumer` long-polls its queue and deletes a message only after the
-  handler succeeds. On failure it sets the message's visibility to 4, 8, 16,
-  32 s; on the 5th delivery SQS redrive (`maxReceiveCount` 5) moves the original
-  message to `<queue>-dlq` (about 60 s in total). Malformed messages (bad JSON,
-  missing required field, wrong type) take the same path. Each attempt has a
-  10 s timeout. Replay: `aws sqs start-message-move-task --source-arn <dlq arn>`.
+  handler succeeds. On failure it sets the message's visibility to a doubling
+  wait; on the last delivery SQS redrive moves the original message to
+  `<queue>-dlq`. `ConsumerOptions` (per consumer, checked at startup) sets this:
+  defaults 4, 8, 16, 32 s, `MaxReceiveCount` 5 (about 60 s in total), 10 s
+  handler timeout, 30 s visibility timeout. The payment check uses 1-minute
+  first retry and 6 deliveries in production (configuration). Malformed
+  messages (bad JSON, missing required field, type without a handler) take the
+  same path. Replay: `aws sqs start-message-move-task --source-arn <dlq arn>`.
 - `processed_events` (consumer's own database) holds handled event IDs with a
   short lease while handling, so duplicates and parallel deliveries are handled
   once. A crash between handling and marking means one more handling
@@ -119,12 +136,13 @@ first and dropped; see "Findings" below.
   Parameters`, `RespectNullableAnnotations`); unknown fields are ignored, so new
   optional fields are backward compatible.
 
-### Wire format and topology (`src/Messaging/Topology.cs`)
+### Wire format and topology
 
 - CloudEvents 1.0 JSON (`id`, `type` such as `booking.confirmed.v1`, `source`,
   `time`, `data` in camelCase), SNS raw delivery.
-- Topic `booking-events`; queues `notifications-booking-events` and
-  `reporting-booking-events`, each with `-dlq`. Queues and DLQs keep messages
+- Topics `booking-events` and `payment-events` (`Contracts.Topics`); queues
+  `notifications-booking-events`, `reporting-booking-events` and
+  `booking-payment-status-checks` (each app's `Program`), each with `-dlq`. Queues and DLQs keep messages
   14 days (the SQS maximum; the default is 4). Each subscription filters on the
   body's `type` and has an SNS redrive policy to the same DLQ, so a DLQ holds
   both events SNS could not deliver and events the consumer could not handle.
@@ -142,6 +160,11 @@ Set `FailureDemo:FailPnrPrefix` to `FAIL` in
 `FAIL01` (see `Booking.Api.http`), watch the retries and the DLQ, clear the
 setting, then start a move task to replay.
 
+Payment check: set `Payments:UnknownStatusRefPrefix` to `UNK` in
+`src/Booking.Api/appsettings.Development.json` and schedule a check for
+`UNK-0001`. In Development it is due after 20 s, retried after 5, 10 and 20 s,
+then dead-lettered to `booking-payment-status-checks-dlq`.
+
 ### Findings (verified live, 11 scenarios)
 
 All pass: fan-out; one consumer down; broker paused (202 in ~0.4 s, delivered
@@ -150,6 +173,12 @@ delivery and republish dropped; malformed messages to the DLQ; SNS filter drops
 other types; 12 parallel calls per PNR give one event; MySQL down gives 503;
 emulator restart with events waiting in the outbox; consumer database down
 for 100 s (consumers paused, nothing in the DLQ, all handled after recovery).
+
+Re-run after the reusability changes (live): confirmation and cancellation on
+each worker's one queue; delayed check published ~5 s after due; unknown
+payment status and the Reporting failure demo each dead-lettered with their own
+retry timings, both replayed; a delayed event survived an API restart; workers
+never receive payment events.
 
 Why not Wolverine 6.68 (tried first): its CloudEvents writer dead-lettered
 events reloaded from the outbox; unreadable messages were copied to the DLQ but
