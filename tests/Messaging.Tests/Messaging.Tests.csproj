@@ -7,7 +7,10 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <!-- Oracle's EF Core provider (MySql.Data driver): the outbox must join its transactions. -->
+    <PackageReference Include="MySql.EntityFrameworkCore" />
     <PackageReference Include="NSubstitute" />
     <PackageReference Include="Testcontainers.MySql" />
     <PackageReference Include="xunit.runner.visualstudio" />

@@ -1,3 +1,4 @@
+using System.Data.Common;
 using Messaging.CloudEvents;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -26,43 +27,67 @@ public sealed class EventOutbox(
     /// </summary>
     /// <param name="transaction">
     /// The caller's transaction, when the event belongs with a business change
-    /// in the same database: both are then saved, or neither is.
+    /// in the same database: both are then saved, or neither is. Any MySQL
+    /// driver's transaction works, including EF Core's
+    /// (<c>dbContext.Database.CurrentTransaction.GetDbTransaction()</c>).
+    /// </param>
+    /// <param name="delay">
+    /// Publish the event only after this long, for example a payment status
+    /// check a few minutes after the payment starts. The wait is kept in the
+    /// database, so it survives restarts and has no upper limit.
     /// </param>
     /// <returns>The event, and whether it was new (false for a repeat).</returns>
     public async Task<(CloudEvent Event, bool IsNew)> RaiseAsync<TEvent>(
         TEvent data,
         string key,
         CancellationToken ct,
-        MySqlTransaction? transaction = null)
+        DbTransaction? transaction = null,
+        TimeSpan? delay = null)
         where TEvent : notnull
     {
+        if (delay < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(delay), delay, "The delay cannot be negative.");
+        }
+
+        if (transaction is not null && transaction.Connection is null)
+        {
+            throw new ArgumentException("The transaction has no connection; it is already committed or rolled back.",
+                nameof(transaction));
+        }
+
         var now = clock.GetUtcNow();
+        var dueAt = now + (delay ?? TimeSpan.Zero);
         var cloudEvent = CloudEvent.Create(data, key, environment.ApplicationName, now);
 
-        await using var connection = transaction is null ? await dataSource.OpenConnectionAsync(ct) : null;
-        await using var command = new MySqlCommand(
+        // Built from the caller's own connection, so the insert joins its
+        // transaction whichever ADO.NET driver it uses.
+        await using var ownConnection = transaction is null ? await dataSource.OpenConnectionAsync(ct) : null;
+        await using var command = (transaction?.Connection ?? ownConnection!).CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText =
             """
-            INSERT IGNORE INTO outbox_events (id, type, topic, body, created_at, next_attempt_at)
-            VALUES (@id, @type, @topic, @body, @now, @now)
-            """,
-            transaction?.Connection ?? connection,
-            transaction);
-        command.Parameters.AddWithValue("@id", cloudEvent.Id);
-        command.Parameters.AddWithValue("@type", cloudEvent.Type);
-        command.Parameters.AddWithValue("@topic", routes.TopicFor(typeof(TEvent)));
-        command.Parameters.AddWithValue("@body", cloudEvent.ToJson());
-        command.Parameters.AddWithValue("@now", now.UtcDateTime);
+            INSERT IGNORE INTO outbox_events (id, type, topic, body, created_at, due_at, next_attempt_at)
+            VALUES (@id, @type, @topic, @body, @now, @due, @due)
+            """;
+        AddParameter(command, "@id", cloudEvent.Id);
+        AddParameter(command, "@type", cloudEvent.Type);
+        AddParameter(command, "@topic", routes.TopicFor(typeof(TEvent)));
+        AddParameter(command, "@body", cloudEvent.ToJson());
+        AddParameter(command, "@now", now.UtcDateTime);
+        AddParameter(command, "@due", dueAt.UtcDateTime);
 
         var isNew = await command.ExecuteNonQueryAsync(ct) == 1;
 
         if (isNew)
         {
-            logger.LogInformation("Saved event {EventId} ({EventType}) for publishing", cloudEvent.Id, cloudEvent.Type);
-            if (transaction is null)
+            logger.LogInformation("Saved event {EventId} ({EventType}) for publishing at {DueAt}",
+                cloudEvent.Id, cloudEvent.Type, dueAt);
+            if (transaction is null && dueAt <= now)
             {
                 // Publish now rather than at the relay's next poll. Inside a caller's
-                // transaction the row is not visible until it commits; the poll
-                // picks it up then.
+                // transaction the row is not visible until it commits, and a delayed
+                // event is not due yet; the poll picks both up later.
                 signal.Notify();
             }
         }
@@ -73,6 +98,14 @@ public sealed class EventOutbox(
         }
 
         return (cloudEvent, isNew);
+    }
+
+    private static void AddParameter(DbCommand command, string name, object value)
+    {
+        var parameter = command.CreateParameter();
+        parameter.ParameterName = name;
+        parameter.Value = value;
+        command.Parameters.Add(parameter);
     }
 }
 

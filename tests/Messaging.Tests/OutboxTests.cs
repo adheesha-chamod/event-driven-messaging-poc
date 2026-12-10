@@ -131,6 +131,36 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Transaction_that_has_already_ended_is_rejected()
+    {
+        var pnr = NewPnr();
+        await using var connection = await _db.OpenConnectionAsync(Ct);
+        await using var transaction = await connection.BeginTransactionAsync(Ct);
+        await transaction.CommitAsync(Ct);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct, transaction));
+        Assert.Equal(0, await CountAsync());
+    }
+
+    [Fact]
+    public async Task Delayed_event_is_saved_with_a_later_due_time()
+    {
+        var pnr = NewPnr();
+
+        await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), pnr, Ct, delay: TimeSpan.FromMinutes(5));
+
+        Assert.Equal(1, await CountAsync(
+            "due_at = next_attempt_at AND TIMESTAMPDIFF(SECOND, created_at, due_at) BETWEEN 299 AND 301"));
+    }
+
+    [Fact]
+    public async Task Negative_delay_is_rejected()
+    {
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            Outbox().RaiseAsync(CloudEventTests.Booking(), "ABC123", Ct, delay: TimeSpan.FromSeconds(-1)));
+    }
+
+    [Fact]
     public async Task Raise_fails_with_a_database_error_when_mysql_is_unreachable()
     {
         await using var down = new MySqlDataSource(MySqlFixture.UnreachableConnectionString);
@@ -193,6 +223,28 @@ public sealed class OutboxTests(MySqlFixture mySql) : IAsyncLifetime
         await RunRelayAsync(() => Task.Delay(TimeSpan.FromSeconds(1), Ct));
 
         await _sns.DidNotReceive().PublishAsync(Arg.Any<PublishRequest>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Delayed_event_is_published_when_due_and_not_before()
+    {
+        string later = NewPnr(), soon = NewPnr();
+        await Outbox().RaiseAsync(CloudEventTests.Booking(later), later, Ct, delay: TimeSpan.FromHours(1));
+        var (soonEvent, _) = await Outbox().RaiseAsync(CloudEventTests.Booking(soon), soon, Ct, delay: TimeSpan.FromSeconds(2));
+        var started = DateTime.UtcNow;
+
+        await RunRelayAsync(async () =>
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1), Ct);
+            await _sns.DidNotReceive().PublishAsync(Arg.Any<PublishRequest>(), Arg.Any<CancellationToken>());
+
+            await Db.WaitUntilAsync(async () => await CountAsync("sent_at IS NOT NULL") == 1,
+                TimeSpan.FromSeconds(15), "the 2-second event is published once due");
+        });
+
+        Assert.True(DateTime.UtcNow - started >= TimeSpan.FromSeconds(2));
+        await _sns.Received(1).PublishAsync(Arg.Is<PublishRequest>(r => r.Message.Contains(soonEvent.Id)), Arg.Any<CancellationToken>());
+        Assert.Equal(1, await CountAsync($"sent_at IS NULL AND body LIKE '%{later}%'"));
     }
 
     [Fact]

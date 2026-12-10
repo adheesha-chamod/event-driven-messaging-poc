@@ -14,15 +14,16 @@ public interface IEventHandler<in TEvent>
     Task HandleAsync(TEvent message, EventContext context, CancellationToken ct);
 }
 
-/// <param name="Delivery">Which delivery of the message this is, from 1 to <see cref="Topology.MaxReceiveCount"/>.</param>
+/// <param name="Delivery">Which delivery of the message this is, from 1 to the queue's <see cref="ConsumerOptions.MaxReceiveCount"/>.</param>
 public sealed record EventContext(string EventId, string EventType, string Source, DateTimeOffset Time, int Delivery);
 
 /// <summary>
-/// Reads one SQS queue and hands each event to its handler.
+/// Reads one SQS queue and hands each event to the handler for its type.
 /// </summary>
 /// <remarks>
 /// A message is deleted only after its handler succeeds. On failure it stays on
-/// the queue, hidden for a delay that doubles each time (4, 8, 16, 32 seconds);
+/// the queue, hidden for a delay that doubles each time (by default 4, 8, 16,
+/// 32 seconds; see <see cref="ConsumerOptions"/>);
 /// after the last allowed delivery the queue's redrive policy moves the original
 /// message to the dead-letter queue, from where it can be moved back to replay.
 /// Malformed messages take the same path. Each event ID is handled once (see
@@ -35,15 +36,15 @@ public sealed record EventContext(string EventId, string EventType, string Sourc
 /// starts still uses one delivery.
 /// </para>
 /// </remarks>
-public sealed class EventConsumer<TEvent, THandler>(
+internal sealed class EventConsumer(
     string queue,
+    IReadOnlyDictionary<string, EventRoute> routes,
+    ConsumerOptions options,
     IAmazonSQS sqs,
     ProcessedEvents processedEvents,
     IServiceScopeFactory scopes,
-    ILogger<EventConsumer<TEvent, THandler>> logger) : BackgroundService
-    where THandler : IEventHandler<TEvent>
+    ILogger<EventConsumer> logger) : BackgroundService
 {
-    private static readonly string EventType = CloudEvent.TypeOf(typeof(TEvent));
     private static readonly TimeSpan CleanupInterval = TimeSpan.FromHours(1);
     private static readonly TimeSpan DatabaseCheckInterval = TimeSpan.FromSeconds(5);
 
@@ -71,7 +72,7 @@ public sealed class EventConsumer<TEvent, THandler>(
                     QueueUrl = queueUrl,
                     MaxNumberOfMessages = 10,
                     WaitTimeSeconds = 20,
-                    VisibilityTimeout = (int)Topology.VisibilityTimeout.TotalSeconds,
+                    VisibilityTimeout = (int)options.VisibilityTimeout.TotalSeconds,
                     MessageSystemAttributeNames = ["ApproximateReceiveCount"]
                 }, stoppingToken);
 
@@ -117,15 +118,15 @@ public sealed class EventConsumer<TEvent, THandler>(
         try
         {
             var cloudEvent = CloudEvent.Parse(message.Body);
-            if (cloudEvent.Type != EventType)
+            if (!routes.TryGetValue(cloudEvent.Type, out var route))
             {
                 throw new InvalidOperationException(
-                    $"Received event type '{cloudEvent.Type}' on a queue for '{EventType}'; check the subscription filter.");
+                    $"Received event type '{cloudEvent.Type}' on queue '{queue}', which has no handler for it; check the subscription filter.");
             }
 
-            var data = cloudEvent.ReadData<TEvent>();
+            var data = route.Read(cloudEvent);
 
-            switch (await processedEvents.ClaimAsync(cloudEvent.Id, cloudEvent.Type, Topology.VisibilityTimeout, stoppingToken))
+            switch (await processedEvents.ClaimAsync(cloudEvent.Id, cloudEvent.Type, options.VisibilityTimeout, stoppingToken))
             {
                 case ClaimResult.AlreadyProcessed:
                     logger.LogInformation("Event {EventId} was already handled; dropping the duplicate", cloudEvent.Id);
@@ -136,18 +137,17 @@ public sealed class EventConsumer<TEvent, THandler>(
                     // Another delivery is handling it; look again when its lease ends.
                     logger.LogInformation("Event {EventId} is being handled by another delivery", cloudEvent.Id);
                     await sqs.ChangeMessageVisibilityAsync(queueUrl, message.ReceiptHandle,
-                        (int)Topology.VisibilityTimeout.TotalSeconds, stoppingToken);
+                        (int)options.VisibilityTimeout.TotalSeconds, stoppingToken);
                     return;
             }
 
             claimedEventId = cloudEvent.Id;
             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken))
             {
-                timeout.CancelAfter(Topology.HandlerTimeout);
+                timeout.CancelAfter(options.HandlerTimeout);
                 await using var scope = scopes.CreateAsyncScope();
-                var handler = scope.ServiceProvider.GetRequiredService<THandler>();
                 var context = new EventContext(cloudEvent.Id, cloudEvent.Type, cloudEvent.Source, cloudEvent.Time, delivery);
-                await handler.HandleAsync(data, context, timeout.Token);
+                await route.Handle(scope.ServiceProvider, data, context, timeout.Token);
             }
 
             await processedEvents.MarkProcessedAsync(cloudEvent.Id, stoppingToken);
@@ -171,7 +171,7 @@ public sealed class EventConsumer<TEvent, THandler>(
                     logger.LogError(e, "Database for {Queue} is unreachable; pausing until it answers", queue);
                 }
 
-                await SetVisibilityAsync(queueUrl, message, Topology.FirstRetryDelay, stoppingToken);
+                await SetVisibilityAsync(queueUrl, message, options.FirstRetryDelay, stoppingToken);
                 return;
             }
 
@@ -222,18 +222,18 @@ public sealed class EventConsumer<TEvent, THandler>(
 
     private async Task RetryLaterAsync(string queueUrl, Message message, int delivery, Exception error, CancellationToken ct)
     {
-        var delay = Topology.RetryDelayAfter(delivery);
+        var delay = options.RetryDelayAfter(delivery);
         if (delay == TimeSpan.Zero)
         {
             logger.LogError(error,
                 "Message {MessageId} on {Queue} failed on delivery {Delivery} of {Max}; moving it to the dead-letter queue",
-                message.MessageId, queue, delivery, Topology.MaxReceiveCount);
+                message.MessageId, queue, delivery, options.MaxReceiveCount);
         }
         else
         {
             logger.LogWarning(
                 "Message {MessageId} on {Queue} failed on delivery {Delivery} of {Max} ({Error}); retrying in {Delay}",
-                message.MessageId, queue, delivery, Topology.MaxReceiveCount, error.Message, delay);
+                message.MessageId, queue, delivery, options.MaxReceiveCount, error.Message, delay);
         }
 
         await SetVisibilityAsync(queueUrl, message, delay, ct);

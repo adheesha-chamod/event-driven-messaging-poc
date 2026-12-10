@@ -1,37 +1,16 @@
 namespace Messaging;
 
 /// <summary>
-/// Names of the SNS topics and SQS queues, and the delivery settings. On real
-/// AWS, Terraform creates the topics, queues and subscriptions with these names
-/// and settings; locally, <see cref="LocalAwsProvisioner"/> does.
+/// Settings shared by every service. Topic and queue names belong to the
+/// services that own them; retry settings are per consumer
+/// (<see cref="Consumers.ConsumerOptions"/>). On real AWS, Terraform creates
+/// the topics, queues and subscriptions with these settings; locally,
+/// <see cref="Aws.LocalAwsProvisioner"/> does.
 /// </summary>
 public static class Topology
 {
-    public const string BookingEventsTopic = "booking-events";
-
-    public const string NotificationsQueue = "notifications-booking-events";
-    public const string ReportingQueue = "reporting-booking-events";
-
     /// <summary>Each queue's dead-letter queue is its own name plus "-dlq".</summary>
     public static string DeadLetterQueueFor(string queue) => $"{queue}-dlq";
-
-    /// <summary>
-    /// Deliveries before SQS moves a message to the dead-letter queue. With
-    /// <see cref="FirstRetryDelay"/> doubling after each failure, the retries wait
-    /// 4 + 8 + 16 + 32 = 60 seconds in total.
-    /// </summary>
-    public const int MaxReceiveCount = 5;
-
-    public static readonly TimeSpan FirstRetryDelay = TimeSpan.FromSeconds(4);
-
-    /// <summary>
-    /// How long a received message stays hidden while it is handled. If the
-    /// consumer stops mid-way, the message is delivered again after this long.
-    /// </summary>
-    public static readonly TimeSpan VisibilityTimeout = TimeSpan.FromSeconds(30);
-
-    /// <summary>Longest a handler may run before the attempt counts as failed.</summary>
-    public static readonly TimeSpan HandlerTimeout = TimeSpan.FromSeconds(10);
 
     /// <summary>How long published events stay in the outbox table.</summary>
     public static readonly TimeSpan OutboxRetention = TimeSpan.FromDays(7);
@@ -48,14 +27,4 @@ public static class Topology
     /// without losing events.
     /// </summary>
     public static readonly TimeSpan MessageRetention = TimeSpan.FromDays(14);
-
-    /// <summary>
-    /// The wait before redelivery after the given failed delivery: 4 s after the
-    /// first, then 8, 16, 32. After the last delivery there is no wait, so SQS
-    /// moves the message to the dead-letter queue straight away.
-    /// </summary>
-    public static TimeSpan RetryDelayAfter(int failedDelivery) =>
-        failedDelivery >= MaxReceiveCount
-            ? TimeSpan.Zero
-            : FirstRetryDelay * Math.Pow(2, failedDelivery - 1);
 }

@@ -57,18 +57,57 @@ public static class MessagingSetup
 
     /// <summary>
     /// Consumes <typeparamref name="TEvent"/> from this service's own queue,
-    /// subscribed to <paramref name="topic"/> for that event type only.
+    /// subscribed to <paramref name="topic"/> for that event type only. A
+    /// service that handles several event types uses the other overload, with
+    /// one queue for all of them.
     /// </summary>
     public static IHostApplicationBuilder AddEventConsumer<TEvent, THandler>(
-        this IHostApplicationBuilder builder, string topic, string queue)
-        where THandler : class, IEventHandler<TEvent>
+        this IHostApplicationBuilder builder, string topic, string queue, Action<ConsumerOptions>? configure = null)
+        where THandler : class, IEventHandler<TEvent> =>
+        builder.AddEventConsumer(queue, handlers => handlers.Handle<TEvent, THandler>(topic), configure);
+
+    /// <summary>
+    /// Consumes this service's own <paramref name="queue"/>: one queue (and one
+    /// dead-letter queue) for every event type in <paramref name="handlers"/>,
+    /// subscribed to each topic for those types only.
+    /// </summary>
+    public static IHostApplicationBuilder AddEventConsumer(
+        this IHostApplicationBuilder builder,
+        string queue,
+        Action<EventConsumerBuilder> handlers,
+        Action<ConsumerOptions>? configure = null)
     {
-        builder.Services.AddScoped<THandler>();
+        ArgumentException.ThrowIfNullOrWhiteSpace(queue);
+        var consumer = new EventConsumerBuilder();
+        handlers(consumer);
+        if (consumer.Routes.Count == 0)
+        {
+            throw new InvalidOperationException($"Queue '{queue}' has no event handlers.");
+        }
+
+        var options = new ConsumerOptions();
+        configure?.Invoke(options);
+        options.Validate(queue);
+
+        if (builder.Services.Any(d => d.ImplementationInstance is EventSubscription existing && existing.Queue == queue))
+        {
+            throw new InvalidOperationException(
+                $"Queue '{queue}' is already consumed; add all its event types in one AddEventConsumer call.");
+        }
+
+        var routes = consumer.Routes;
+        foreach (var handlerType in routes.Values.Select(r => r.HandlerType).Distinct())
+        {
+            builder.Services.TryAddScoped(handlerType);
+        }
+
         builder.Services.TryAddSingleton<ProcessedEvents>();
-        builder.Services.AddSingleton(new EventSubscription(topic, queue, [CloudEvent.TypeOf(typeof(TEvent))]));
+        builder.Services.AddSingleton(new EventSubscription(queue, options, routes.Values
+            .GroupBy(r => r.Topic)
+            .ToDictionary(g => g.Key, g => (IReadOnlyList<string>)g.Select(r => r.EventType).ToArray())));
         builder.Services.AddSingleton(new SchemaScript("processed_events.sql"));
         builder.Services.AddSingleton<IHostedService>(sp =>
-            ActivatorUtilities.CreateInstance<EventConsumer<TEvent, THandler>>(sp, queue));
+            ActivatorUtilities.CreateInstance<EventConsumer>(sp, queue, routes, options));
         return builder;
     }
 
@@ -101,6 +140,20 @@ public static class MessagingSetup
             await services.GetRequiredService<LocalAwsProvisioner>().ProvisionAsync(topics, ct);
         }
     }
+}
+
+/// <summary>
+/// The tables the library needs, for a service's own migrations (for example
+/// an EF Core migration's <c>migrationBuilder.Sql(MessagingSchema.Outbox)</c>).
+/// Each script is safe to run again.
+/// </summary>
+public static class MessagingSchema
+{
+    /// <summary>The outbox table, for services that raise events.</summary>
+    public static string Outbox => SchemaScript.Read("outbox_events.sql");
+
+    /// <summary>The handled-event table, for services that consume events.</summary>
+    public static string ProcessedEvents => SchemaScript.Read("processed_events.sql");
 }
 
 /// <summary>A SQL script (in Messaging/Sql) that creates tables this service needs.</summary>

@@ -8,7 +8,7 @@ using MySqlConnector;
 namespace Messaging.Outbox;
 
 /// <summary>
-/// Publishes saved events to SNS. Each pending row is retried with exponential
+/// Publishes saved events to SNS once they are due. Each pending row is retried with exponential
 /// backoff (1 s, 2 s, 4 s ... up to 1 minute between attempts) until SNS accepts
 /// it; nothing is ever dropped. Rows are claimed with SKIP LOCKED, so several
 /// instances of the service never publish the same row at once.
@@ -72,10 +72,10 @@ public sealed class OutboxRelay(
         var pending = new List<PendingEvent>();
         await using (var select = new MySqlCommand(
             """
-            SELECT id, type, topic, body, attempts, created_at
+            SELECT id, type, topic, body, attempts, due_at
             FROM outbox_events
             WHERE sent_at IS NULL AND next_attempt_at <= UTC_TIMESTAMP(6)
-            ORDER BY created_at
+            ORDER BY due_at
             LIMIT @batch
             FOR UPDATE SKIP LOCKED
             """, connection, transaction))
@@ -151,7 +151,9 @@ public sealed class OutboxRelay(
             ("@delayMicroseconds", (long)(delay.TotalMilliseconds * 1000)),
             ("@error", Truncate($"{e.GetType().Name}: {e.Message}", 1000)));
 
-        var age = DateTime.UtcNow - item.CreatedAt;
+        // Counted from when the event was due, so a delayed event is not
+        // reported as stuck while it is still waiting for its time.
+        var age = DateTime.UtcNow - item.DueAt;
         if (age > StuckAfter)
         {
             logger.LogError(e,
@@ -193,7 +195,7 @@ public sealed class OutboxRelay(
 
     private static string Truncate(string value, int length) => value.Length <= length ? value : value[..length];
 
-    private sealed record PendingEvent(string Id, string Type, string Topic, string Body, int Attempts, DateTime CreatedAt);
+    private sealed record PendingEvent(string Id, string Type, string Topic, string Body, int Attempts, DateTime DueAt);
 }
 
 /// <summary>

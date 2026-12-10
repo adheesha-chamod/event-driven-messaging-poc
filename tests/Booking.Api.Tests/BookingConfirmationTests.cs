@@ -191,6 +191,43 @@ public sealed class BookingConfirmationTests(MySqlFixture mySql) : IAsyncLifetim
     }
 
     /// <summary>The real API, on its own database, with SNS replaced by a stand-in.</summary>
+    // --- Other events from the same service ---
+
+    [Fact]
+    public async Task Cancelling_a_booking_saves_booking_cancelled_for_the_booking_events_topic()
+    {
+        var pnr = NewPnr();
+
+        var response = await _client.PostAsJsonAsync($"/v1/bookings/{pnr}/cancellation",
+            new { bookingId = Guid.NewGuid(), reason = "Customer request" }, TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
+        Assert.Equal("booking.cancelled.v1", (string?)json["eventType"]);
+        Assert.Equal("booking-events", await _db.ScalarAsync<string>("SELECT topic FROM outbox_events WHERE id = @id", ("@id", (string)json["eventId"]!)));
+    }
+
+    [Fact]
+    public async Task Payment_status_check_is_scheduled_for_after_the_configured_delay()
+    {
+        var response = await _client.PostAsJsonAsync("/v1/payments/PAY-1001/status-check", new { pnr = "ABC123" },
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        var json = JsonNode.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
+        Assert.Equal("payment.status-check-due.v1", (string?)json["eventType"]);
+        Assert.NotNull(json["dueAt"]);
+        Assert.Equal(1L, await _db.ScalarAsync<long>(
+            "SELECT COUNT(*) FROM outbox_events WHERE id = @id AND topic = 'payment-events' AND sent_at IS NULL " +
+            "AND TIMESTAMPDIFF(SECOND, created_at, due_at) BETWEEN 599 AND 601", ("@id", (string)json["eventId"]!)));
+
+        // Scheduling the same payment again schedules nothing new.
+        var again = JsonNode.Parse(await (await _client.PostAsJsonAsync("/v1/payments/PAY-1001/status-check", new { pnr = "ABC123" },
+            TestContext.Current.CancellationToken)).Content.ReadAsStringAsync(TestContext.Current.CancellationToken))!;
+        Assert.False((bool)again["isNew"]!);
+        Assert.Null(again["dueAt"]);
+    }
+
     private sealed class BookingApi(string connectionString) : WebApplicationFactory<Program>
     {
         public IAmazonSimpleNotificationService Sns { get; } = Substitute.For<IAmazonSimpleNotificationService>();
@@ -199,6 +236,7 @@ public sealed class BookingConfirmationTests(MySqlFixture mySql) : IAsyncLifetim
         {
             builder.UseEnvironment("Testing");
             builder.UseSetting("ConnectionStrings:Booking", connectionString);
+            builder.UseSetting("Payments:StatusCheckDelay", "00:10:00");
             builder.ConfigureTestServices(services =>
             {
                 services.RemoveAll<IAmazonSimpleNotificationService>();

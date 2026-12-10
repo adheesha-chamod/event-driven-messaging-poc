@@ -27,13 +27,27 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
     private static string Event(string pnr = "ABC123") =>
         CloudEvent.Create(CloudEventTests.Booking(pnr), pnr + Guid.NewGuid(), "test", DateTimeOffset.UtcNow).ToJson();
 
-    /// <summary>Runs a consumer until the message is deleted or given a new visibility.</summary>
-    private async Task<Outcome> DeliverAsync(string body, int delivery = 1, MySqlDataSource? db = null)
+    private static string Cancellation(string pnr = "ABC123") =>
+        CloudEvent.Create(new BookingCancelled(Guid.NewGuid(), pnr, "Customer request", DateTimeOffset.UtcNow),
+            pnr + Guid.NewGuid(), "test", DateTimeOffset.UtcNow).ToJson();
+
+    /// <summary>A consumer of one queue that carries two event types, each with its own handler.</summary>
+    private EventConsumer Consumer(MySqlDataSource db, ConsumerOptions? options = null)
     {
-        var services = new ServiceCollection().AddSingleton(_handler).AddScoped<TestHandler>().BuildServiceProvider();
-        var consumer = new EventConsumer<BookingConfirmed, TestHandler>(
-            "test-queue", _queue.Sqs, new ProcessedEvents(db ?? _db), services.GetRequiredService<IServiceScopeFactory>(),
-            NullLogger<EventConsumer<BookingConfirmed, TestHandler>>.Instance);
+        var services = new ServiceCollection().AddSingleton(_handler)
+            .AddScoped<TestHandler>().AddScoped<CancelledHandler>().BuildServiceProvider();
+        var routes = new EventConsumerBuilder()
+            .Handle<BookingConfirmed, TestHandler>("booking-events")
+            .Handle<BookingCancelled, CancelledHandler>("booking-events")
+            .Routes;
+        return new EventConsumer("test-queue", routes, options ?? new ConsumerOptions(), _queue.Sqs,
+            new ProcessedEvents(db), services.GetRequiredService<IServiceScopeFactory>(), NullLogger<EventConsumer>.Instance);
+    }
+
+    /// <summary>Runs a consumer until the message is deleted or given a new visibility.</summary>
+    private async Task<Outcome> DeliverAsync(string body, int delivery = 1, MySqlDataSource? db = null, ConsumerOptions? options = null)
+    {
+        var consumer = Consumer(db ?? _db, options);
 
         var handle = _queue.Send(body, delivery);
         await consumer.StartAsync(CancellationToken.None);
@@ -57,6 +71,47 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
         Assert.Equal("ABC123", handled.Message.Pnr);
         Assert.Equal(1, handled.Context.Delivery);
         Assert.Equal("Processed", await _db.ScalarAsync<string>("SELECT status FROM processed_events"));
+    }
+
+    [Fact]
+    public async Task Each_event_type_on_a_shared_queue_goes_to_its_own_handler()
+    {
+        var confirmed = await DeliverAsync(Event("CONF01"));
+        var cancelled = await DeliverAsync(Cancellation("CANC01"));
+
+        Assert.True(confirmed.Deleted && cancelled.Deleted);
+        Assert.Equal("CONF01", Assert.Single(_handler.Calls).Message.Pnr);
+        var (message, context) = Assert.Single(_handler.CancelledCalls);
+        Assert.Equal(("CANC01", "booking.cancelled.v1"), (message.Pnr, context.EventType));
+        Assert.Equal(["booking.cancelled.v1", "booking.confirmed.v1"],
+            (await _db.ScalarAsync<string>("SELECT GROUP_CONCAT(event_type ORDER BY event_type) FROM processed_events"))!.Split(','));
+    }
+
+    [Theory]
+    [InlineData(1, 60)]
+    [InlineData(2, 120)]
+    [InlineData(3, 0)]
+    public async Task Retry_waits_follow_the_consumers_own_options(int delivery, int expectedSeconds)
+    {
+        _handler.Behaviour = (_, _) => throw new InvalidOperationException("gateway cannot tell yet");
+        var slowRetries = new ConsumerOptions { FirstRetryDelay = TimeSpan.FromMinutes(1), MaxReceiveCount = 3 };
+
+        var outcome = await DeliverAsync(Event(), delivery, options: slowRetries);
+
+        Assert.Equal((false, expectedSeconds), (outcome.Deleted, outcome.VisibilitySeconds));
+    }
+
+    [Fact]
+    public async Task Handler_timeout_follows_the_consumers_own_options()
+    {
+        _handler.Behaviour = (_, ct) => Task.Delay(Timeout.Infinite, ct);
+        var quickTimeout = new ConsumerOptions { HandlerTimeout = TimeSpan.FromSeconds(1) };
+
+        var started = DateTime.UtcNow;
+        var outcome = await DeliverAsync(Event(), options: quickTimeout);
+
+        Assert.Equal(4, outcome.VisibilitySeconds);
+        Assert.InRange(DateTime.UtcNow - started, TimeSpan.Zero, TimeSpan.FromSeconds(5));
     }
 
     [Fact]
@@ -140,10 +195,10 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Event_of_another_type_is_not_handled()
+    public async Task Event_of_a_type_the_queue_has_no_handler_for_is_not_handled()
     {
         var json = JsonNode.Parse(Event())!;
-        json["type"] = "booking.cancelled.v1";
+        json["type"] = "booking.rebooked.v1";
 
         var outcome = await DeliverAsync(json.ToJsonString());
 
@@ -160,7 +215,7 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
 
         var outcome = await DeliverAsync(body);
 
-        Assert.Equal((false, (int)Topology.VisibilityTimeout.TotalSeconds), (outcome.Deleted, outcome.VisibilitySeconds));
+        Assert.Equal((false, (int)new ConsumerOptions().VisibilityTimeout.TotalSeconds), (outcome.Deleted, outcome.VisibilitySeconds));
         Assert.Empty(_handler.Calls);
     }
 
@@ -186,7 +241,7 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
         // an outage instead gives it the short pause delay.
         var outcome = await DeliverAsync(Event(), delivery: 5, db: down);
 
-        Assert.Equal((false, (int)Topology.FirstRetryDelay.TotalSeconds), (outcome.Deleted, outcome.VisibilitySeconds));
+        Assert.Equal((false, (int)new ConsumerOptions().FirstRetryDelay.TotalSeconds), (outcome.Deleted, outcome.VisibilitySeconds));
         Assert.Empty(_handler.Calls);
     }
 
@@ -198,9 +253,7 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
         var receivesAfterOutage = _queue.Receives;
 
         var second = _queue.Send(Event(), 1);
-        var services = new ServiceCollection().AddSingleton(_handler).AddScoped<TestHandler>().BuildServiceProvider();
-        var consumer = new EventConsumer<BookingConfirmed, TestHandler>("test-queue", _queue.Sqs, new ProcessedEvents(down),
-            services.GetRequiredService<IServiceScopeFactory>(), NullLogger<EventConsumer<BookingConfirmed, TestHandler>>.Instance);
+        var consumer = Consumer(down);
         await consumer.StartAsync(CancellationToken.None);
         await _queue.OutcomeAsync(second, Wait);
         await Task.Delay(TimeSpan.FromSeconds(2), Ct);
@@ -222,6 +275,21 @@ public sealed class EventConsumerTests(MySqlFixture mySql) : IAsyncLifetime
         public Func<BookingConfirmed, CancellationToken, Task>? Behaviour { get; set; }
 
         public List<(BookingConfirmed Message, EventContext Context)> Calls { get; } = [];
+
+        public List<(BookingCancelled Message, EventContext Context)> CancelledCalls { get; } = [];
+    }
+
+    public sealed class CancelledHandler(HandlerScript script) : IEventHandler<BookingCancelled>
+    {
+        public Task HandleAsync(BookingCancelled message, EventContext context, CancellationToken ct)
+        {
+            lock (script.CancelledCalls)
+            {
+                script.CancelledCalls.Add((message, context));
+            }
+
+            return Task.CompletedTask;
+        }
     }
 
     public sealed class TestHandler(HandlerScript script) : IEventHandler<BookingConfirmed>
