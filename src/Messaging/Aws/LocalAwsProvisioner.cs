@@ -7,15 +7,13 @@ using Microsoft.Extensions.Logging;
 
 namespace Messaging.Aws;
 
-/// <summary>A consumer's queue and, per topic, the event types it receives from that topic.</summary>
-internal sealed record EventSubscription(
-    string Queue,
-    IReadOnlyDictionary<string, IReadOnlyList<string>> EventTypesByTopic);
+/// <summary>A consumer's queue and the topics (one per event type) it reads.</summary>
+internal sealed record EventSubscription(string Queue, IReadOnlyList<string> Topics);
 
 /// <summary>
 /// Creates this app's topics, queues and subscriptions in the local AWS
 /// Emulator, the way Terraform does on real AWS. Each consumer owns its queue,
-/// its dead-letter queue and one subscription per topic it reads. Every step
+/// its dead-letter queue and one subscription per topic (event type) it reads. Every step
 /// can run again: it creates what is missing and brings settings up to date.
 /// </summary>
 internal sealed class LocalAwsProvisioner(
@@ -42,7 +40,7 @@ internal sealed class LocalAwsProvisioner(
     {
         // The consumer may start before the publisher, so it creates the topics too.
         var topicArns = new Dictionary<string, string>();
-        foreach (var topic in subscription.EventTypesByTopic.Keys)
+        foreach (var topic in subscription.Topics)
         {
             topicArns[topic] = (await sns.CreateTopicAsync(topic, ct)).TopicArn;
         }
@@ -72,28 +70,24 @@ internal sealed class LocalAwsProvisioner(
             [QueueAttributeName.Policy] = AllowTopicsToSend(queueArn, topicArns.Values)
         }, ct);
 
-        foreach (var (topic, eventTypes) in subscription.EventTypesByTopic)
+        foreach (var topic in subscription.Topics)
         {
             var subscriptionArn = (await sns.SubscribeAsync(new SubscribeRequest(topicArns[topic], "sqs", queueArn)
             {
                 ReturnSubscriptionArn = true
             }, ct)).SubscriptionArn;
 
-            // Raw delivery: the queue gets the CloudEvents document itself, not an
-            // SNS wrapper. The filter on the document's "type" keeps out event
-            // types this consumer does not handle. The redrive policy catches
-            // events SNS cannot deliver to the queue (for example after a bad
-            // policy change).
+            // Raw delivery: the queue gets Wolverine's envelope as SNS received it,
+            // not wrapped in an SNS notification. No filter policy: the topic
+            // carries one event type. The redrive policy catches events SNS cannot
+            // deliver to the queue (for example after a bad policy change).
             await SetSubscriptionAttributeAsync(subscriptionArn, "RawMessageDelivery", "true", ct);
-            await SetSubscriptionAttributeAsync(subscriptionArn, "FilterPolicyScope", "MessageBody", ct);
-            await SetSubscriptionAttributeAsync(subscriptionArn, "FilterPolicy",
-                JsonSerializer.Serialize(new { type = eventTypes }), ct);
             await SetSubscriptionAttributeAsync(subscriptionArn, "RedrivePolicy",
                 JsonSerializer.Serialize(new { deadLetterTargetArn = deadLetterArn }), ct);
 
             logger.LogInformation(
-                "Queue {Queue} (dead-letter queue {DeadLetterQueue}) is subscribed to {Topic} for {EventTypes}",
-                subscription.Queue, deadLetterQueue, topic, eventTypes);
+                "Queue {Queue} (dead-letter queue {DeadLetterQueue}) is subscribed to {Topic}",
+                subscription.Queue, deadLetterQueue, topic);
         }
     }
 

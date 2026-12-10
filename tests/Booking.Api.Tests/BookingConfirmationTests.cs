@@ -4,7 +4,6 @@ using System.Text;
 using System.Text.Json.Nodes;
 using Booking.Api.Data;
 using Contracts;
-using Messaging.CloudEvents;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
 using Microsoft.AspNetCore.TestHost;
@@ -86,10 +85,10 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         return session.Sent.Envelopes().ToArray();
     }
 
-    private static CloudEvent CloudEventOf(Envelope envelope) => CloudEvent.Parse(Encoding.UTF8.GetString(envelope.Data!));
+    private static TEvent EventOf<TEvent>(Envelope envelope) => Assert.IsType<TEvent>(envelope.Message);
 
     [Fact]
-    public async Task Confirming_a_booking_publishes_one_cloudevent_to_the_booking_events_topic()
+    public async Task Confirming_a_booking_publishes_one_event_to_its_topic()
     {
         var pnr = NewPnr();
         HttpResponseMessage response = null!;
@@ -102,11 +101,10 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         Assert.True((bool)json["isNew"]!);
 
         var envelope = Assert.Single(sent);
-        Assert.Equal("sns://booking-events", envelope.Destination!.ToString().TrimEnd('/'));
-        var cloudEvent = CloudEventOf(envelope);
-        Assert.Equal(("booking.confirmed.v1", "Booking.Api", envelope.Id.ToString()), (cloudEvent.Type, cloudEvent.Source, cloudEvent.Id));
-        Assert.Equal(7, Guid.Parse(cloudEvent.Id).Version);
-        var data = cloudEvent.ReadData<BookingConfirmed>();
+        Assert.Equal("sns://booking-confirmed-v1", envelope.Destination!.ToString().TrimEnd('/'));
+        Assert.Equal(("booking.confirmed.v1", "Booking.Api"), (envelope.MessageType, envelope.Source));
+        Assert.Equal(7, envelope.Id.Version);
+        var data = EventOf<BookingConfirmed>(envelope);
         Assert.Equal((pnr, 125.5m, 2), (data.Pnr, data.TotalAmount, data.PassengerCount));
     }
 
@@ -193,9 +191,9 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
     [Fact]
     public async Task Currency_is_published_in_upper_case()
     {
-        var sent = await SentDuringAsync(() => ConfirmAsync(NewPnr(), Body(currency: "omr")));
+        var sent = await SentDuringAsync(() => ConfirmAsync(NewPnr(), Body(currency: "usd")));
 
-        Assert.Equal("OMR", CloudEventOf(Assert.Single(sent)).ReadData<BookingConfirmed>().Currency);
+        Assert.Equal("USD", EventOf<BookingConfirmed>(Assert.Single(sent)).Currency);
     }
 
     [Theory]
@@ -288,8 +286,8 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         Assert.Equal("booking.cancelled.v1", (string?)(await JsonAsync(response))["eventType"]);
         var envelope = Assert.Single(sent);
-        Assert.Equal("sns://booking-events", envelope.Destination!.ToString().TrimEnd('/'));
-        Assert.Equal(pnr, CloudEventOf(envelope).ReadData<BookingCancelled>().Pnr);
+        Assert.Equal("sns://booking-cancelled-v1", envelope.Destination!.ToString().TrimEnd('/'));
+        Assert.Equal(pnr, EventOf<BookingCancelled>(envelope).Pnr);
     }
 
     [Fact]

@@ -35,12 +35,11 @@ public sealed class LocalAwsProvisionerTests
     }
 
     [Fact]
-    public async Task Queue_reading_two_topics_gets_a_subscription_per_topic_and_a_policy_allowing_both()
+    public async Task Queue_gets_a_raw_subscription_per_event_topic_and_a_policy_allowing_each()
     {
         var messaging = new MessagingBuilder().Consume("reporting", events => events
-            .Receive<BookingConfirmed>("booking-events")
-            .Receive<BookingCancelled>("booking-events")
-            .Receive<PaymentStatusCheckDue>("payment-events"));
+            .Receive<BookingConfirmed>()
+            .Receive<BookingCancelled>());
 
         await new LocalAwsProvisioner(_sns, _sqs, messaging, NullLogger<LocalAwsProvisioner>.Instance)
             .ProvisionAsync(Ct);
@@ -51,16 +50,18 @@ public sealed class LocalAwsProvisionerTests
             .GetArguments()[1]!;
         var allowed = JsonNode.Parse(queueAttributes["Policy"])!["Statement"]!.AsArray()
             .Select(s => (string)s!["Condition"]!["ArnEquals"]!["aws:SourceArn"]!);
-        Assert.Equal(["arn:aws:sns:us-east-1:000000000000:booking-events", "arn:aws:sns:us-east-1:000000000000:payment-events"], allowed);
+        Assert.Equal(["arn:aws:sns:us-east-1:000000000000:booking-confirmed-v1", "arn:aws:sns:us-east-1:000000000000:booking-cancelled-v1"], allowed);
         Assert.Equal(Topology.MaxReceiveCount, (int)JsonNode.Parse(queueAttributes["RedrivePolicy"])!["maxReceiveCount"]!);
 
-        var filters = _sns.ReceivedCalls()
-            .Where(c => c.GetArguments()[0] is SetSubscriptionAttributesRequest { AttributeName: "FilterPolicy" })
-            .Select(c => (SetSubscriptionAttributesRequest)c.GetArguments()[0]!)
-            .ToDictionary(r => r.SubscriptionArn, r => r.AttributeValue);
-        Assert.Equal("{\"type\":[\"booking.confirmed.v1\",\"booking.cancelled.v1\"]}",
-            filters["arn:aws:sns:us-east-1:000000000000:booking-events:sub"]);
-        Assert.Equal("{\"type\":[\"payment.status-check-due.v1\"]}",
-            filters["arn:aws:sns:us-east-1:000000000000:payment-events:sub"]);
+        var subscriptionAttributes = _sns.ReceivedCalls()
+            .Select(c => c.GetArguments()[0])
+            .OfType<SetSubscriptionAttributesRequest>()
+            .ToLookup(r => r.SubscriptionArn, r => r.AttributeName);
+        Assert.Equal(2, subscriptionAttributes.Count);
+        foreach (var attributes in subscriptionAttributes)
+        {
+            // One event type per topic: raw delivery and a redrive policy, no filter policy.
+            Assert.Equal(["RawMessageDelivery", "RedrivePolicy"], attributes.Order());
+        }
     }
 }

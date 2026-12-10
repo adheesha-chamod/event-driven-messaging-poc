@@ -1,4 +1,4 @@
-using Messaging.CloudEvents;
+using Messaging;
 using Microsoft.EntityFrameworkCore;
 using Npgsql;
 using Wolverine;
@@ -21,7 +21,7 @@ public sealed class IdempotentEvents(IDbContextOutbox<BookingDbContext> outbox, 
     public async Task<bool> RaiseAsync<TEvent>(TEvent @event, IdempotencyKey key, CancellationToken ct, TimeSpan? delay = null)
         where TEvent : notnull
     {
-        var scope = CloudEvent.TypeOf(typeof(TEvent));
+        var scope = EventNames.NameOf(typeof(TEvent));
         var db = outbox.DbContext;
         if (await FindAsync(db, scope, key, ct) is { } existing)
         {

@@ -1,7 +1,6 @@
 using System.Reflection;
 using JasperFx;
 using Messaging.Aws;
-using Messaging.CloudEvents;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -18,9 +17,11 @@ public static class MessagingSetup
     /// <summary>
     /// Sets up Wolverine for this service: its PostgreSQL database holds the
     /// outbox (events wait there until SNS has them), the inbox (drops
-    /// duplicates) and scheduled events; events go to SNS topics and come in
-    /// from this service's own SQS queue as CloudEvents; failed events are
-    /// retried with growing waits, then moved to the queue's dead-letter queue.
+    /// duplicates), scheduled events and dead letters; each event type goes to
+    /// its own SNS topic and comes in from this service's own SQS queue, in
+    /// Wolverine's own message format; failed events are retried with growing
+    /// waits, then moved to the queue's dead-letter queue, from where Wolverine
+    /// copies them into its dead-letter table for inspection and replay.
     /// Uses real AWS, or the local AWS Emulator when "Aws:ServiceUrl" is set.
     /// </summary>
     public static IHostApplicationBuilder AddMessaging(
@@ -45,8 +46,6 @@ public static class MessagingSetup
         }
 
         var eventTypes = messaging.EventTypes;
-        var serializer = new CloudEventSerializer(eventTypes, builder.Environment.ApplicationName);
-        var mapper = new CloudEventEnvelopeMapper();
 
         builder.UseWolverine(opts =>
         {
@@ -66,10 +65,12 @@ public static class MessagingSetup
 
             // Event IDs are UUIDv7, so they sort by time.
             opts.EnvelopeIdGeneration = EnvelopeIdGeneration.GuidV7;
-            opts.AddSerializer(serializer);
-            foreach (var (type, name) in eventTypes.All)
+            // Event data is System.Text.Json with the EventJson rules; each event
+            // is known on the wire by its [MessageIdentity] name, not its .NET name.
+            opts.UseSystemTextJsonForSerialization(json => EventJson.Apply(json));
+            foreach (var type in eventTypes.Keys)
             {
-                opts.RegisterMessageType(type, name);
+                opts.RegisterMessageType(type);
             }
 
             if (messaging.Published.Count > 0)
@@ -88,30 +89,29 @@ public static class MessagingSetup
                     sns.AutoProvision();
                 }
 
-                foreach (var (type, topic) in messaging.Published)
+                foreach (var type in messaging.Published)
                 {
-                    opts.PublishMessage(type).ToSnsTopic(topic).InteropWith(mapper).DefaultSerializer(serializer);
+                    opts.PublishMessage(type).ToSnsTopic(EventNames.TopicOf(type));
                 }
             }
 
             if (messaging.Consumer is { } consumer)
             {
                 var deadLetterQueue = Topology.DeadLetterQueueFor(consumer.Queue);
+                // Wolverine moves a failed event to the queue's SQS dead-letter queue
+                // (by default one shared "wolverine-dead-letter-queue"), then drains
+                // that queue into its wolverine_dead_letters table, where it can be
+                // queried and replayed. SNS delivery failures and SQS's own redrive
+                // land in the same dead-letter queue, so they are drained too.
                 var sqs = opts.UseAmazonSqsTransport(config => clients.Configure(config))
-                    .DefaultDeadLetterQueueName(deadLetterQueue);
+                    .DefaultDeadLetterQueueName(deadLetterQueue)
+                    .EnableDeadLetterQueueRecovery();
                 if (clients.Credentials is { } credentials)
                 {
                     sqs.Credentials(credentials);
                 }
 
-                // Read the dead-letter time, so a replayed dead letter is recognised.
-                opts.ListenToSqsQueue(consumer.Queue, queue => queue.MessageAttributeNames = [CloudEventEnvelopeMapper.FailedAt])
-                    .InteropWith(mapper)
-                    .DefaultSerializer(serializer)
-                    // Dead letters keep the original CloudEvent as their body (by
-                    // default Wolverine writes its own binary envelope there), so
-                    // any tool can read them and a move task can replay them.
-                    .ConfigureDeadLetterQueue(deadLetterQueue, queue => queue.Mapper = mapper);
+                opts.ListenToSqsQueue(consumer.Queue);
 
                 // A service has one queue, so its retry settings apply to all its handlers.
                 opts.DefaultExecutionTimeout = consumer.Options.HandlerTimeout;

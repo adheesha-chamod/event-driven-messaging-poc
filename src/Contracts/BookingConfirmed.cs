@@ -1,3 +1,5 @@
+using Wolverine.Attributes;
+
 namespace Contracts;
 
 /// <summary>
@@ -9,7 +11,7 @@ namespace Contracts;
 /// rejected. Add new fields as optional parameters with a default, so events
 /// from older producers stay valid and older consumers ignore the new field.
 /// </remarks>
-[EventType("booking.confirmed.v1")]
+[MessageIdentity("booking.confirmed.v1")]
 public sealed record BookingConfirmed(
     Guid BookingId,
     string Pnr,

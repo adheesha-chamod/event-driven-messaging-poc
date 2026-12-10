@@ -43,7 +43,8 @@ Idempotency-Key: confirm-abc123-v1
 
 ### Failure demo: with "FailureDemo:FailPnrPrefix": "FAIL" in
 ### Reporting.Worker/appsettings.Development.json, Reporting retries after
-### 4, 8, 16 and 32 seconds, then the message goes to reporting-booking-events-dlq.
+### 4, 8, 16 and 32 seconds, then the message goes to reporting-booking-events-dlq
+### and from there to wolverine_dead_letters in the reporting database.
 POST {{host}}/v1/bookings/FAIL01/confirmation
 Content-Type: application/json
 Idempotency-Key: {{$uuid}}

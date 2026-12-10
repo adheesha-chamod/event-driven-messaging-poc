@@ -1,6 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
-using Messaging.CloudEvents;
+using Messaging;
 
 namespace Booking.Api.Data;
 
@@ -37,7 +37,7 @@ public sealed record IdempotencyKey
             throw new ArgumentException($"The idempotency key must be 1 to {MaxLength} characters.", nameof(key));
         }
 
-        var json = JsonSerializer.SerializeToUtf8Bytes(request, request.GetType(), CloudEvent.Json);
+        var json = JsonSerializer.SerializeToUtf8Bytes(request, request.GetType(), EventJson.Options);
         return new IdempotencyKey(key, Convert.ToHexStringLower(SHA256.HashData(json)));
     }
 }

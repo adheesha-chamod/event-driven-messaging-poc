@@ -1,8 +1,11 @@
 # Event-Driven Messaging POC
 
 A proof of concept for event-driven communication between .NET services on AWS
-(SNS and SQS), in an airline booking domain. A booking API raises a "booking
-confirmed" event, and two worker services receive it.
+(SNS and SQS), in an airline booking domain. A booking API raises "booking
+confirmed" and "booking cancelled" events, which two worker services receive,
+and schedules a delayed payment status check that it handles itself.
+Messaging runs on [Wolverine](https://wolverinefx.net/) with its PostgreSQL
+outbox and inbox.
 
 Everything runs on your machine: PostgreSQL and an AWS emulator run in Docker, and
 the .NET services run with `dotnet run` or from your IDE. No AWS account is
@@ -17,7 +20,7 @@ The results, the alternatives compared and the cost estimate are in the
 |---|---|---|
 | [.NET SDK](https://dotnet.microsoft.com/download/dotnet/10.0) | 10.0 | Building, running and testing the services |
 | [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine with Compose v2) | Recent | PostgreSQL, the AWS emulator, and the tests' throwaway database |
-| [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) | Optional | Looking at queues and replaying failed messages |
+| [AWS CLI v2](https://docs.aws.amazon.com/cli/latest/userguide/getting-started-install.html) | Optional | Looking at the topics and queues |
 | An HTTP client | Optional | Sending requests: the `.http` file works in Visual Studio, Rider and VS Code (REST Client) |
 
 These local ports must be free: **5433** (PostgreSQL), **9297** (AWS emulator) and
@@ -110,23 +113,30 @@ What to expect:
 2. Confirm booking `FAIL01` (there's a request for it in the `.http` file).
 3. Watch the Reporting worker retry after 4, 8, 16 and 32 seconds (each up to
    about 5 seconds later), then move the event to its dead-letter queue, about
-   75 seconds after the request. The dead letter is the original CloudEvent,
-   with the error in its message attributes. The Notifications worker handles
-   the same booking normally.
-4. Set `"FailPnrPrefix"` back to `""`.
-5. Replay the failed message with the AWS CLI (see below):
+   75 seconds after the request. Wolverine then copies it from there into the
+   `wolverine_dead_letters` table of the reporting database, with the error.
+   The Notifications worker handles the same booking normally.
+4. Look at the dead letter; the event data is plain JSON inside `body`:
 
    ```powershell
-   aws sqs start-message-move-task --source-arn arn:aws:sqs:us-east-1:000000000000:reporting-booking-events-dlq
+   docker compose exec postgres psql -U poc -d reporting -c "SELECT id, exception_message, convert_from(substring(body FROM position('\x7b22'::bytea IN body)), 'UTF8') AS data FROM wolverine.wolverine_dead_letters"
    ```
 
-   The Reporting worker now records the sale.
+5. Set `"FailPnrPrefix"` back to `""`.
+6. Replay it:
+
+   ```powershell
+   docker compose exec postgres psql -U poc -d reporting -c "UPDATE wolverine.wolverine_dead_letters SET replayable = true"
+   ```
+
+   Within about 10 seconds the Reporting worker records the sale.
 
 The payment status check fails the same way: set
 `"UnknownStatusRefPrefix": "UNK"` in
 `src/Booking.Api/appsettings.Development.json` and schedule a check for
 `UNK-0001`. It is retried after 5, 10 and 20 seconds (its own settings), then
-moved to `booking-payment-status-checks-dlq`.
+moved to `booking-payment-status-checks-dlq` and from there to the booking
+database's `wolverine_dead_letters`.
 
 ### Use the AWS CLI with the emulator
 
@@ -138,16 +148,20 @@ repository root:
 $dir = "$PWD\.aws-emulator\9297"; $env:AWS_ENDPOINT_URL = "https://127.0.0.1:9297"; $env:AWS_SHARED_CREDENTIALS_FILE = "$dir\emulator_credentials"; $env:AWS_CONFIG_FILE = "$dir\config"; $env:AWS_CA_BUNDLE = "$dir\ca.pem"; $env:AWS_REGION = "us-east-1"; $env:AWS_DISABLE_HOST_PREFIX_INJECTION = "true"; $env:AWS_PAGER = ""
 ```
 
-Then, for example, list the queues or count the messages in a dead-letter
-queue:
+Then, for example, list the topics (one per event type) and the queues:
+
+```powershell
+aws sns list-topics
+```
 
 ```powershell
 aws sqs list-queues
 ```
 
-```powershell
-aws sqs get-queue-attributes --queue-url https://127.0.0.1:9297/000000000000/reporting-booking-events-dlq --attribute-names ApproximateNumberOfMessages
-```
+The dead-letter queues are usually empty: Wolverine moves failed messages from
+them into the database within seconds. Messages on the queues are Wolverine
+envelopes, base64-encoded, so read events in the service logs or, once failed,
+in `wolverine_dead_letters`.
 
 ## Test
 
@@ -169,14 +183,14 @@ dotnet test --project tests/Messaging.Tests
 Run one test class:
 
 ```powershell
-dotnet test --project tests/Messaging.Tests --filter-class Messaging.Tests.CloudEventWireTests
+dotnet test --project tests/Messaging.Tests --filter-class Messaging.Tests.TopologyTests
 ```
 
 The first run downloads the `postgres:18-alpine` image.
 
 | Project | Covers |
 |---|---|
-| `tests/Messaging.Tests` | Event format and IDs, the CloudEvents wire format through Wolverine (events reloaded from the outbox, malformed bodies, dead letters and their replay), retry settings and their checks, topology and local queue setup |
+| `tests/Messaging.Tests` | JSON rules for event data (required fields, unknown fields), event names and topics, retry settings and their checks, topology and local queue setup |
 | `tests/Booking.Api.Tests` | The booking API with Wolverine's outbox on PostgreSQL: confirmation (published event, repeated and parallel requests, validation errors, database unavailable), cancellation, and scheduling a payment status check |
 
 ## Stop and clean up

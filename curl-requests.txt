@@ -73,7 +73,8 @@ curl --location 'http://localhost:5000/v1/payments/PAY-1001/status-check' \
 
 Failure demo, Reporting (set "FailureDemo:FailPnrPrefix": "FAIL" in
 src/Reporting.Worker/appsettings.Development.json first; Reporting retries after
-4, 8, 16 and 32 seconds, then the message goes to reporting-booking-events-dlq):
+4, 8, 16 and 32 seconds, then the message goes to reporting-booking-events-dlq
+and from there to wolverine_dead_letters in the reporting database):
 
 curl --location 'http://localhost:5000/v1/bookings/FAIL01/confirmation' \
 --header 'Content-Type: application/json' \
@@ -89,7 +90,8 @@ curl --location 'http://localhost:5000/v1/bookings/FAIL01/confirmation' \
 
 Failure demo, payment check (set "Payments:UnknownStatusRefPrefix": "UNK" in
 src/Booking.Api/appsettings.Development.json first; retried after 5, 10 and 20
-seconds, then the message goes to booking-payment-status-checks-dlq):
+seconds, then the message goes to booking-payment-status-checks-dlq and
+from there to wolverine_dead_letters in the booking database):
 
 curl --location 'http://localhost:5000/v1/payments/UNK-0001/status-check' \
 --header 'Content-Type: application/json' \

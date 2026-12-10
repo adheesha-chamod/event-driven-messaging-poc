@@ -23,11 +23,11 @@ public class Program
         // A gateway that cannot tell a payment's status yet is asked again with
         // growing waits of minutes, not seconds (set in configuration).
         builder.AddMessaging(connectionStringName: "Booking", messaging => messaging
-            .Publish<BookingConfirmed>(Topics.BookingEvents)
-            .Publish<BookingCancelled>(Topics.BookingEvents)
-            .Publish<PaymentStatusCheckDue>(Topics.PaymentEvents)
+            .Publish<BookingConfirmed>()
+            .Publish<BookingCancelled>()
+            .Publish<PaymentStatusCheckDue>()
             .Consume(PaymentStatusCheckQueue,
-                events => events.Receive<PaymentStatusCheckDue>(Topics.PaymentEvents),
+                events => events.Receive<PaymentStatusCheckDue>(),
                 options => builder.Configuration.GetSection("PaymentStatusChecks:Consumer").Bind(options))
             .Wolverine(options => options.UseEntityFrameworkCoreTransactions()));
 

@@ -1,37 +1,37 @@
 using Messaging.Aws;
-using Messaging.CloudEvents;
 using Messaging.Consumers;
 using Wolverine;
 
 namespace Messaging;
 
 /// <summary>
-/// What a service publishes and what it consumes. Handlers are plain Wolverine
-/// handlers in the service's own assembly (a class named *Handler with a
-/// Handle method taking the event); Wolverine finds them at startup.
+/// What a service publishes and what it consumes. Each event type has its own
+/// SNS topic (<see cref="EventNames.TopicOf"/>). Handlers are plain Wolverine
+/// handlers in the service's own assembly (a class named *Handler with a Handle
+/// method taking the event); Wolverine finds them at startup.
 /// </summary>
 public sealed class MessagingBuilder
 {
-    private readonly Dictionary<Type, string> _published = new();
+    private readonly List<Type> _published = [];
 
-    /// <summary>Publishes <typeparamref name="TEvent"/> to <paramref name="topic"/> through the outbox.</summary>
-    public MessagingBuilder Publish<TEvent>(string topic)
+    /// <summary>Publishes <typeparamref name="TEvent"/> to its own topic through the outbox.</summary>
+    public MessagingBuilder Publish<TEvent>()
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(topic);
-        CloudEvent.TypeOf(typeof(TEvent));
-        if (!_published.TryAdd(typeof(TEvent), topic))
+        EventNames.NameOf(typeof(TEvent));
+        if (_published.Contains(typeof(TEvent)))
         {
-            throw new InvalidOperationException($"{typeof(TEvent).Name} is already published to '{_published[typeof(TEvent)]}'.");
+            throw new InvalidOperationException($"{typeof(TEvent).Name} is already published.");
         }
 
+        _published.Add(typeof(TEvent));
         return this;
     }
 
     /// <summary>
     /// Consumes this service's own <paramref name="queue"/>: one queue (and one
     /// dead-letter queue) for every event type in <paramref name="events"/>,
-    /// subscribed to each topic for those types only. A service has one queue,
-    /// so one slow event type never holds up another service.
+    /// subscribed to each of their topics. A service has one queue, so one slow
+    /// event type never holds up another service.
     /// </summary>
     public MessagingBuilder Consume(string queue, Action<ConsumerBuilder> events, Action<ConsumerOptions>? configure = null)
     {
@@ -44,7 +44,7 @@ public sealed class MessagingBuilder
 
         var consumer = new ConsumerBuilder();
         events(consumer);
-        if (consumer.Topics.Count == 0)
+        if (consumer.Events.Count == 0)
         {
             throw new InvalidOperationException($"Queue '{queue}' receives no event types.");
         }
@@ -53,7 +53,7 @@ public sealed class MessagingBuilder
         configure?.Invoke(options);
         options.Validate(queue);
 
-        Consumer = new ConsumerRegistration(queue, consumer.Topics, options);
+        Consumer = new ConsumerRegistration(queue, consumer.Events, options);
         return this;
     }
 
@@ -69,41 +69,55 @@ public sealed class MessagingBuilder
 
     internal Action<WolverineOptions>? ConfigureWolverine { get; private set; }
 
-    internal IReadOnlyDictionary<Type, string> Published => _published;
+    internal IReadOnlyList<Type> Published => _published;
 
-    internal IEnumerable<string> PublishedTopics => _published.Values.Distinct();
+    internal IEnumerable<string> PublishedTopics => _published.Select(EventNames.TopicOf);
 
     internal ConsumerRegistration? Consumer { get; private set; }
 
     internal EventSubscription? Subscription => Consumer is null
         ? null
-        : new EventSubscription(Consumer.Queue, Consumer.Topics
-            .GroupBy(e => e.Value)
-            .ToDictionary(g => g.Key, g => (IReadOnlyList<string>)g.Select(e => CloudEvent.TypeOf(e.Key)).ToArray()));
+        : new EventSubscription(Consumer.Queue, Consumer.Events.Select(EventNames.TopicOf).ToArray());
 
-    internal EventTypes EventTypes =>
-        new(_published.Keys.Concat(Consumer?.Topics.Keys ?? Enumerable.Empty<Type>()));
+    /// <summary>Every event type this service publishes or receives, with its wire name; names must be unique.</summary>
+    internal IReadOnlyDictionary<Type, string> EventTypes
+    {
+        get
+        {
+            var byName = new Dictionary<string, Type>();
+            foreach (var type in _published.Concat(Consumer?.Events ?? []).Distinct())
+            {
+                var name = EventNames.NameOf(type);
+                if (!byName.TryAdd(name, type))
+                {
+                    throw new InvalidOperationException($"{type.Name} and {byName[name].Name} have the same event type '{name}'.");
+                }
+            }
+
+            return byName.ToDictionary(e => e.Value, e => e.Key);
+        }
+    }
 }
 
-/// <summary>The event types one consumer queue receives and the topic each comes from.</summary>
+/// <summary>The event types one consumer queue receives.</summary>
 public sealed class ConsumerBuilder
 {
-    private readonly Dictionary<Type, string> _topics = new();
+    private readonly List<Type> _events = [];
 
-    /// <summary>Receives <typeparamref name="TEvent"/>, published to <paramref name="topic"/>.</summary>
-    public ConsumerBuilder Receive<TEvent>(string topic)
+    /// <summary>Receives <typeparamref name="TEvent"/> from its topic.</summary>
+    public ConsumerBuilder Receive<TEvent>()
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(topic);
-        CloudEvent.TypeOf(typeof(TEvent));
-        if (!_topics.TryAdd(typeof(TEvent), topic))
+        EventNames.NameOf(typeof(TEvent));
+        if (_events.Contains(typeof(TEvent)))
         {
             throw new InvalidOperationException($"{typeof(TEvent).Name} is already received on this queue.");
         }
 
+        _events.Add(typeof(TEvent));
         return this;
     }
 
-    internal IReadOnlyDictionary<Type, string> Topics => _topics;
+    internal IReadOnlyList<Type> Events => _events;
 }
 
-internal sealed record ConsumerRegistration(string Queue, IReadOnlyDictionary<Type, string> Topics, ConsumerOptions Options);
+internal sealed record ConsumerRegistration(string Queue, IReadOnlyList<Type> Events, ConsumerOptions Options);

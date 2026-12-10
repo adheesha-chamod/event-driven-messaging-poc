@@ -34,7 +34,7 @@ internal static class EventRequests
         {
             var isNew = await events.RaiseAsync(@event, key, ct, delay);
             var dueAt = isNew && delay is { } wait ? DateTimeOffset.UtcNow + wait : (DateTimeOffset?)null;
-            return controller.Accepted(new EventAccepted(Messaging.CloudEvents.CloudEvent.TypeOf(typeof(TEvent)), isNew, dueAt));
+            return controller.Accepted(new EventAccepted(Messaging.EventNames.NameOf(typeof(TEvent)), isNew, dueAt));
         }
         catch (IdempotencyKeyReusedException)
         {

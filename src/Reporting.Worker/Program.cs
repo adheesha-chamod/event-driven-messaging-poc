@@ -13,8 +13,8 @@ public class Program
         var builder = Host.CreateApplicationBuilder(args);
         builder.AddMessaging(connectionStringName: "Reporting", messaging => messaging
             .Consume(Queue, events => events
-                .Receive<BookingConfirmed>(Topics.BookingEvents)
-                .Receive<BookingCancelled>(Topics.BookingEvents)));
+                .Receive<BookingConfirmed>()
+                .Receive<BookingCancelled>()));
 
         if (builder.Environment.IsDevelopment())
         {

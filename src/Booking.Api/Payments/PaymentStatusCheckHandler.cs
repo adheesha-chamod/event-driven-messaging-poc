@@ -1,5 +1,5 @@
 using Contracts;
-using Messaging.CloudEvents;
+using Messaging;
 using Microsoft.Extensions.Options;
 using Wolverine;
 
@@ -26,6 +26,6 @@ public sealed class PaymentStatusCheckHandler(
 
         logger.LogInformation(
             "Checked status of payment {PaymentRef} for booking {Pnr} (started {StartedAt}, attempt {Attempt}), event {EventId}",
-            message.PaymentRef, message.Pnr, message.PaymentStartedAt, envelope.Attempts, CloudEventLog.EventId(envelope));
+            message.PaymentRef, message.Pnr, message.PaymentStartedAt, envelope.Attempts, envelope.Id);
     }
 }

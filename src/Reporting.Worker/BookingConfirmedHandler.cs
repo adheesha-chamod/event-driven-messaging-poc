@@ -1,5 +1,5 @@
 using Contracts;
-using Messaging.CloudEvents;
+using Messaging;
 using Microsoft.Extensions.Options;
 using Wolverine;
 
@@ -13,7 +13,7 @@ public sealed class BookingConfirmedHandler(
     public void Handle(BookingConfirmed message, Envelope envelope)
     {
         logger.LogInformation("Received event (attempt {Attempt}):{NewLine}{Event}",
-            envelope.Attempts, Environment.NewLine, CloudEventLog.Indented(envelope));
+            envelope.Attempts, Environment.NewLine, EventLog.Indented(envelope));
 
         var failPrefix = failureDemo.CurrentValue.FailPnrPrefix;
         if (!string.IsNullOrEmpty(failPrefix) && message.Pnr.StartsWith(failPrefix, StringComparison.Ordinal))
@@ -23,7 +23,7 @@ public sealed class BookingConfirmedHandler(
 
         logger.LogInformation(
             "Recorded sale for booking {Pnr}: {Amount} {Currency}, event {EventId}",
-            message.Pnr, message.TotalAmount, message.Currency, CloudEventLog.EventId(envelope));
+            message.Pnr, message.TotalAmount, message.Currency, envelope.Id);
     }
 }
 

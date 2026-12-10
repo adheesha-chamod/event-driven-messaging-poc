@@ -1,5 +1,5 @@
 using Contracts;
-using Messaging.CloudEvents;
+using Messaging;
 using Wolverine;
 
 namespace Notifications.Worker;
@@ -10,10 +10,10 @@ public sealed class BookingConfirmedHandler(ILogger<BookingConfirmedHandler> log
     public void Handle(BookingConfirmed message, Envelope envelope)
     {
         logger.LogInformation("Received event (attempt {Attempt}):{NewLine}{Event}",
-            envelope.Attempts, Environment.NewLine, CloudEventLog.Indented(envelope));
+            envelope.Attempts, Environment.NewLine, EventLog.Indented(envelope));
 
         logger.LogInformation(
             "Sending itinerary for booking {Pnr} ({PassengerCount} passengers), event {EventId}",
-            message.Pnr, message.PassengerCount, CloudEventLog.EventId(envelope));
+            message.Pnr, message.PassengerCount, envelope.Id);
     }
 }

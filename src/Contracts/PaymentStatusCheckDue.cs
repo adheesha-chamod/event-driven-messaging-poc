@@ -1,3 +1,5 @@
+using Wolverine.Attributes;
+
 namespace Contracts;
 
 /// <summary>
@@ -5,7 +7,7 @@ namespace Contracts;
 /// service asks the payment gateway for the payment's real status. A safety net
 /// for gateway notifications that never arrive.
 /// </summary>
-[EventType("payment.status-check-due.v1")]
+[MessageIdentity("payment.status-check-due.v1")]
 public sealed record PaymentStatusCheckDue(
     string PaymentRef,
     string Pnr,

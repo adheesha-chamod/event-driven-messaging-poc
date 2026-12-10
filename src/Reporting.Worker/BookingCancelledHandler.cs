@@ -1,5 +1,5 @@
 using Contracts;
-using Messaging.CloudEvents;
+using Messaging;
 using Wolverine;
 
 namespace Reporting.Worker;
@@ -10,9 +10,9 @@ public sealed class BookingCancelledHandler(ILogger<BookingCancelledHandler> log
     public void Handle(BookingCancelled message, Envelope envelope)
     {
         logger.LogInformation("Received event (attempt {Attempt}):{NewLine}{Event}",
-            envelope.Attempts, Environment.NewLine, CloudEventLog.Indented(envelope));
+            envelope.Attempts, Environment.NewLine, EventLog.Indented(envelope));
 
         logger.LogInformation("Recorded cancellation of booking {Pnr} ({Reason}), event {EventId}",
-            message.Pnr, message.Reason, CloudEventLog.EventId(envelope));
+            message.Pnr, message.Reason, envelope.Id);
     }
 }
