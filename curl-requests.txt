@@ -1,0 +1,96 @@
+Requests for the booking API (http://localhost:5000), for Postman: Import > Raw text, paste one curl.
+Start docker compose and the three services first (see README.md).
+
+
+Confirm a booking (202; both workers handle BookingConfirmed):
+
+curl --location 'http://localhost:5000/v1/bookings/ABC123/confirmation' \
+--header 'Content-Type: application/json' \
+--data '{
+    "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+    "totalAmount": 125.500,
+    "currency": "USD",
+    "passengerCount": 2
+}'
+
+
+==========================================================================================================
+
+Confirm the same booking again (same event ID, "isNew": false, nothing new published):
+
+curl --location 'http://localhost:5000/v1/bookings/ABC123/confirmation' \
+--header 'Content-Type: application/json' \
+--data '{
+    "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+    "totalAmount": 125.500,
+    "currency": "USD",
+    "passengerCount": 2
+}'
+
+
+==========================================================================================================
+
+Cancel a booking (202; both workers handle BookingCancelled on the same queues):
+
+curl --location 'http://localhost:5000/v1/bookings/ABC123/cancellation' \
+--header 'Content-Type: application/json' \
+--data '{
+    "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+    "reason": "Customer request"
+}'
+
+
+==========================================================================================================
+
+Schedule a payment status check (202 with "dueAt"; the booking API handles it
+after Payments:StatusCheckDelay, 20 seconds in Development):
+
+curl --location 'http://localhost:5000/v1/payments/PAY-1001/status-check' \
+--header 'Content-Type: application/json' \
+--data '{
+    "pnr": "ABC123"
+}'
+
+
+==========================================================================================================
+
+Failure demo, Reporting (set "FailureDemo:FailPnrPrefix": "FAIL" in
+src/Reporting.Worker/appsettings.Development.json first; Reporting retries after
+4, 8, 16 and 32 seconds, then the message goes to reporting-booking-events-dlq):
+
+curl --location 'http://localhost:5000/v1/bookings/FAIL01/confirmation' \
+--header 'Content-Type: application/json' \
+--data '{
+    "bookingId": "5c3a9e71-2d48-4b6f-8e0a-7f1b2c3d4e5f",
+    "totalAmount": 80.000,
+    "currency": "USD",
+    "passengerCount": 1
+}'
+
+
+==========================================================================================================
+
+Failure demo, payment check (set "Payments:UnknownStatusRefPrefix": "UNK" in
+src/Booking.Api/appsettings.Development.json first; retried after 5, 10 and 20
+seconds, then the message goes to booking-payment-status-checks-dlq). Each
+payment reference is scheduled once, so use a new one (UNK-0002, ...) to repeat:
+
+curl --location 'http://localhost:5000/v1/payments/UNK-0001/status-check' \
+--header 'Content-Type: application/json' \
+--data '{
+    "pnr": "ABC123"
+}'
+
+
+==========================================================================================================
+
+Invalid request (400: bad PNR, amount, currency and passenger count):
+
+curl --location 'http://localhost:5000/v1/bookings/bad!/confirmation' \
+--header 'Content-Type: application/json' \
+--data '{
+    "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
+    "totalAmount": 0,
+    "currency": "X",
+    "passengerCount": 0
+}'
