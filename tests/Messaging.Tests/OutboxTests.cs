@@ -82,7 +82,7 @@ public sealed class OutboxTests(PostgresFixture postgres) : IAsyncLifetime
         var pnr = NewPnr();
 
         var first = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct);
-        var second = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr) with { BookingVersion = 2 }, Ct);
+        var second = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct);
 
         Assert.True(first.IsNew && second.IsNew);
         Assert.NotEqual(first.Event.Id, second.Event.Id);
@@ -125,7 +125,7 @@ public sealed class OutboxTests(PostgresFixture postgres) : IAsyncLifetime
 
         var confirmed = await Outbox().RaiseAsync(CloudEventTests.Booking(pnr), Ct, idempotencyKey: key);
         var cancelled = await Outbox().RaiseAsync(
-            new BookingCancelled(Guid.NewGuid(), pnr, 2, "Customer request", DateTimeOffset.UtcNow), Ct, idempotencyKey: key);
+            new BookingCancelled(Guid.NewGuid(), pnr, "Customer request", DateTimeOffset.UtcNow), Ct, idempotencyKey: key);
 
         Assert.True(confirmed.IsNew && cancelled.IsNew);
         Assert.Equal(2, await CountAsync());

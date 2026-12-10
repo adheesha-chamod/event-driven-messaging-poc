@@ -13,7 +13,6 @@ public sealed class BookingConfirmationsController(EventOutbox outbox, TimeProvi
 {
     public sealed record ConfirmBookingRequest(
         Guid BookingId,
-        [Range(1, long.MaxValue)] long BookingVersion,
         [Range(0.001, 1_000_000)] decimal TotalAmount,
         [Required, StringLength(3, MinimumLength = 3)] string Currency,
         [Range(1, 9)] int PassengerCount);
@@ -39,7 +38,6 @@ public sealed class BookingConfirmationsController(EventOutbox outbox, TimeProvi
         var bookingConfirmed = new BookingConfirmed(
             request.BookingId,
             pnr,
-            request.BookingVersion,
             request.TotalAmount,
             request.Currency.ToUpperInvariant(),
             request.PassengerCount,

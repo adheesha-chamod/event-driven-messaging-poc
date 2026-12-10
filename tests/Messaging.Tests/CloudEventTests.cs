@@ -10,7 +10,7 @@ public sealed class CloudEventTests
     private static readonly DateTimeOffset Now = new(2026, 12, 9, 10, 30, 0, TimeSpan.Zero);
 
     internal static BookingConfirmed Booking(string pnr = "ABC123") =>
-        new(Guid.Parse("0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90"), pnr, 1, 125.5m, "USD", 2, Now);
+        new(Guid.Parse("0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90"), pnr, 125.5m, "USD", 2, Now);
 
     [Fact]
     public void Id_is_a_uuid_v7_carrying_the_event_time()
@@ -58,7 +58,6 @@ public sealed class CloudEventTests
         Assert.Equal(Now, DateTimeOffset.Parse((string)json["time"]!));
         Assert.Equal("application/json", (string?)json["datacontenttype"]);
         Assert.Equal("ABC123", (string?)json["data"]!["pnr"]);
-        Assert.Equal(1, (long)json["data"]!["bookingVersion"]!);
         Assert.Equal(125.5m, (decimal)json["data"]!["totalAmount"]!);
     }
 

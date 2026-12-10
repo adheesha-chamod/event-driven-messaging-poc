@@ -11,7 +11,6 @@ curl --location 'http://localhost:5000/v1/bookings/ABC123/confirmation' \
 --header 'Idempotency-Key: {{$guid}}' \
 --data '{
     "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-    "bookingVersion": 1,
     "totalAmount": 125.500,
     "currency": "USD",
     "passengerCount": 2
@@ -27,7 +26,6 @@ curl --location 'http://localhost:5000/v1/bookings/ABC123/confirmation' \
 --header 'Idempotency-Key: confirm-abc123-v1' \
 --data '{
     "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-    "bookingVersion": 1,
     "totalAmount": 125.500,
     "currency": "USD",
     "passengerCount": 2
@@ -42,7 +40,6 @@ curl --location 'http://localhost:5000/v1/bookings/ABC123/confirmation' \
 --header 'Idempotency-Key: confirm-abc123-v1' \
 --data '{
     "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-    "bookingVersion": 1,
     "totalAmount": 99.000,
     "currency": "USD",
     "passengerCount": 2
@@ -50,32 +47,14 @@ curl --location 'http://localhost:5000/v1/bookings/ABC123/confirmation' \
 
 ==========================================================================================================
 
-Cancel a booking (202; both workers handle BookingCancelled on the same queues).
-Version 2 is newer than the confirmation, so Notifications sends the notice:
+Cancel a booking (202; both workers handle BookingCancelled on the same queues):
 
 curl --location 'http://localhost:5000/v1/bookings/ABC123/cancellation' \
 --header 'Content-Type: application/json' \
 --header 'Idempotency-Key: {{$guid}}' \
 --data '{
     "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-    "bookingVersion": 2,
     "reason": "Customer request"
-}'
-
-==========================================================================================================
-
-Out-of-order demo: a confirmation with an older version (1) after the cancellation
-(2). Reporting records it; Notifications skips it as stale:
-
-curl --location 'http://localhost:5000/v1/bookings/ABC123/confirmation' \
---header 'Content-Type: application/json' \
---header 'Idempotency-Key: {{$guid}}' \
---data '{
-    "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-    "bookingVersion": 1,
-    "totalAmount": 125.500,
-    "currency": "USD",
-    "passengerCount": 2
 }'
 
 ==========================================================================================================
@@ -101,7 +80,6 @@ curl --location 'http://localhost:5000/v1/bookings/FAIL01/confirmation' \
 --header 'Idempotency-Key: {{$guid}}' \
 --data '{
     "bookingId": "5c3a9e71-2d48-4b6f-8e0a-7f1b2c3d4e5f",
-    "bookingVersion": 1,
     "totalAmount": 80.000,
     "currency": "USD",
     "passengerCount": 1
@@ -122,14 +100,13 @@ curl --location 'http://localhost:5000/v1/payments/UNK-0001/status-check' \
 
 ==========================================================================================================
 
-Invalid request (400: bad PNR, booking version, amount, currency and passenger count):
+Invalid request (400: bad PNR, amount, currency and passenger count):
 
 curl --location 'http://localhost:5000/v1/bookings/bad!/confirmation' \
 --header 'Content-Type: application/json' \
 --header 'Idempotency-Key: {{$guid}}' \
 --data '{
     "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-    "bookingVersion": 0,
     "totalAmount": 0,
     "currency": "X",
     "passengerCount": 0
@@ -143,7 +120,6 @@ curl --location 'http://localhost:5000/v1/bookings/ABC123/confirmation' \
 --header 'Content-Type: application/json' \
 --data '{
     "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-    "bookingVersion": 1,
     "totalAmount": 125.500,
     "currency": "USD",
     "passengerCount": 2

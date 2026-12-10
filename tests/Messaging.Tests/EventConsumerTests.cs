@@ -20,7 +20,7 @@ public sealed class EventConsumerTests(PostgresFixture postgres) : IAsyncLifetim
     private readonly HandlerScript _handler = new();
     private NpgsqlDataSource _db = null!;
 
-    public async ValueTask InitializeAsync() => _db = await postgres.CreateDatabaseAsync("processed_events.sql", "entity_versions.sql");
+    public async ValueTask InitializeAsync() => _db = await postgres.CreateDatabaseAsync("processed_events.sql");
 
     public ValueTask DisposeAsync() => _db.DisposeAsync();
 
@@ -28,7 +28,7 @@ public sealed class EventConsumerTests(PostgresFixture postgres) : IAsyncLifetim
         CloudEvent.Create(CloudEventTests.Booking(pnr), "test", DateTimeOffset.UtcNow).ToJson();
 
     private static string Cancellation(string pnr = "ABC123") =>
-        CloudEvent.Create(new BookingCancelled(Guid.NewGuid(), pnr, 2, "Customer request", DateTimeOffset.UtcNow),
+        CloudEvent.Create(new BookingCancelled(Guid.NewGuid(), pnr, "Customer request", DateTimeOffset.UtcNow),
             "test", DateTimeOffset.UtcNow).ToJson();
 
     /// <summary>A consumer of one queue that carries two event types, each with its own handler.</summary>
@@ -41,7 +41,7 @@ public sealed class EventConsumerTests(PostgresFixture postgres) : IAsyncLifetim
             .Handle<BookingCancelled, CancelledHandler>("booking-events")
             .Routes;
         return new EventConsumer("test-queue", routes, options ?? new ConsumerOptions(), _queue.Sqs,
-            new ProcessedEvents(db), new EntityVersions(db), services.GetRequiredService<IServiceScopeFactory>(), NullLogger<EventConsumer>.Instance);
+            new ProcessedEvents(db), services.GetRequiredService<IServiceScopeFactory>(), NullLogger<EventConsumer>.Instance);
     }
 
     /// <summary>Runs a consumer until the message is deleted or given a new visibility.</summary>

@@ -140,13 +140,10 @@ first and dropped; see "Findings" below.
   short lease while handling, so duplicates and parallel deliveries are handled
   once. A crash between handling and marking means one more handling
   (at-least-once). IDs are kept 15 days, longer than SQS keeps any message.
-- Order is not guaranteed. Booking events carry `bookingVersion` (the
-  booking's version in the booking service). `EntityVersions`
-  (`entity_versions` table, created with every consumer) records the newest
-  version per entity; `RecordIfLatestAsync` returns false for an older one.
-  Notifications skips stale events (no itinerary after a cancellation);
-  Reporting records every event, so it does not use it. Rows not updated for
-  15 days are deleted.
+- Order is not guaranteed, and the POC does not handle it (out of scope).
+  Events carry IDs and key facts; a consumer that needs the latest state
+  fetches it from the owning service, as the target design says. A
+  per-booking version with a stale-event check was tried and removed.
 - If the consumer's database is down, the consumer pauses receiving until it
   answers (checked every 5 s), so waiting messages keep their deliveries
   instead of ending in the DLQ. Only a message received as the outage starts

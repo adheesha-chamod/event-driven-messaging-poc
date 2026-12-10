@@ -42,7 +42,6 @@ internal sealed class EventConsumer(
     ConsumerOptions options,
     IAmazonSQS sqs,
     ProcessedEvents processedEvents,
-    EntityVersions entityVersions,
     IServiceScopeFactory scopes,
     ILogger<EventConsumer> logger) : BackgroundService
 {
@@ -88,13 +87,6 @@ internal sealed class EventConsumer(
                     if (deleted > 0)
                     {
                         logger.LogInformation("Forgot {Count} event IDs older than {Retention}", deleted, Topology.ProcessedEventRetention);
-                    }
-
-                    var forgotten = await entityVersions.DeleteExpiredAsync(stoppingToken);
-                    if (forgotten > 0)
-                    {
-                        logger.LogInformation("Forgot the versions of {Count} entities not updated for {Retention}",
-                            forgotten, Topology.ProcessedEventRetention);
                     }
 
                     nextCleanup = DateTimeOffset.UtcNow + CleanupInterval;

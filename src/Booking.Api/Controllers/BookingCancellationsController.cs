@@ -13,7 +13,6 @@ public sealed class BookingCancellationsController(EventOutbox outbox, TimeProvi
 {
     public sealed record CancelBookingRequest(
         Guid BookingId,
-        [Range(1, long.MaxValue)] long BookingVersion,
         [Required, StringLength(100, MinimumLength = 1)] string Reason);
 
     /// <summary>
@@ -31,7 +30,7 @@ public sealed class BookingCancellationsController(EventOutbox outbox, TimeProvi
         CancellationToken ct)
     {
         var bookingCancelled = new BookingCancelled(
-            request.BookingId, pnr, request.BookingVersion, request.Reason, clock.GetUtcNow());
+            request.BookingId, pnr, request.Reason, clock.GetUtcNow());
 
         try
         {

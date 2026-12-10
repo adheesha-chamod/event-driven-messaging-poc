@@ -102,12 +102,10 @@ public static class MessagingSetup
         }
 
         builder.Services.TryAddSingleton<ProcessedEvents>();
-        builder.Services.TryAddSingleton<EntityVersions>();
         builder.Services.AddSingleton(new EventSubscription(queue, options, routes.Values
             .GroupBy(r => r.Topic)
             .ToDictionary(g => g.Key, g => (IReadOnlyList<string>)g.Select(r => r.EventType).ToArray())));
         builder.Services.AddSingleton(new SchemaScript("processed_events.sql"));
-        builder.Services.AddSingleton(new SchemaScript("entity_versions.sql"));
         builder.Services.AddSingleton<IHostedService>(sp =>
             ActivatorUtilities.CreateInstance<EventConsumer>(sp, queue, routes, options));
         return builder;
@@ -156,9 +154,6 @@ public static class MessagingSchema
 
     /// <summary>The handled-event table, for services that consume events.</summary>
     public static string ProcessedEvents => SchemaScript.Read("processed_events.sql");
-
-    /// <summary>The newest handled version per entity, for consumers (see <see cref="Consumers.EntityVersions"/>).</summary>
-    public static string EntityVersions => SchemaScript.Read("entity_versions.sql");
 }
 
 /// <summary>A SQL script (in Messaging/Sql) that creates tables this service needs.</summary>

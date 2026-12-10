@@ -443,8 +443,8 @@ Size connection pools for several service instances (each instance opens its
 own pool; consider RDS Proxy if instance counts grow).
 
 **Event IDs and ordering (also on this branch).** Two gaps found when
-checking the design against the requirements were fixed before the Wolverine
-step:
+checking the design against the requirements were addressed before the
+Wolverine step:
 
 - **Every event has its own ID** (a UUIDv7). The deterministic ID of section 8
   (type + booking) would have dropped real repeats: a second change, a second
@@ -454,11 +454,13 @@ step:
   which every POST requires. It is stored with the outbox row in the same
   insert, so parallel retries still give one event. A key reused for a
   different request gets 422, which also closes L4.
-- **A per-booking version in each booking event** (`bookingVersion`), as G1
-  suggests. A consumer that acts on the latest state skips anything older
-  than what it has handled (one small table and one SQL statement in the
-  library); a consumer that needs every event, such as reporting, ignores it.
-  No FIFO queues are needed.
+- **Ordering: tried, then removed.** A per-booking version in each booking
+  event (`bookingVersion`, as G1 suggests) with a stale-event check in the
+  consumer worked, but no requirement asks for ordering, and the target
+  design has events carry IDs and key facts with consumers fetching current
+  state from the owning service, which makes late events harmless. It also
+  needs the version to come from the booking record, not the caller. It was
+  removed to keep the POC to its brief; G1 stays open for the real build.
 
 **Next:** repeat the Wolverine trial on this baseline (section 6.4 lists the
 work-arounds W1, W2, W3 and W5 still need).
@@ -629,8 +631,9 @@ for a broker) is not in these figures and widens the gap further.
    and DLQ per consumer, and the idempotency table, as built in this POC.
 2. **Do not use Wolverine**; use the shared messaging library from this POC
    (official AWS SDK, plain SQL).
-3. **Handle ordering with a per-booking version number** (G1), not FIFO, unless
-   a specific consumer needs strict order.
+3. **Handle ordering only where a consumer needs it** (G1): fetch current
+   state from the owning service, or add a per-booking version taken from
+   the booking record. Use FIFO only if a consumer truly needs strict order.
 4. **Set up alarms before go-live** (G4): DLQ depth above zero, oldest message
    age, and the relay's "still unpublished" error.
 5. **Use the outbox's delayed events for scheduled checks** (G3); no extra

@@ -11,7 +11,6 @@ Idempotency-Key: {{$uuid}}
 
 {
   "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-  "bookingVersion": 1,
   "totalAmount": 125.500,
   "currency": "USD",
   "passengerCount": 2
@@ -25,7 +24,6 @@ Idempotency-Key: confirm-abc123-v1
 
 {
   "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-  "bookingVersion": 1,
   "totalAmount": 125.500,
   "currency": "USD",
   "passengerCount": 2
@@ -38,7 +36,6 @@ Idempotency-Key: confirm-abc123-v1
 
 {
   "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-  "bookingVersion": 1,
   "totalAmount": 99.000,
   "currency": "USD",
   "passengerCount": 2
@@ -53,7 +50,6 @@ Idempotency-Key: {{$uuid}}
 
 {
   "bookingId": "5c3a9e71-2d48-4b6f-8e0a-7f1b2c3d4e5f",
-  "bookingVersion": 1,
   "totalAmount": 80.000,
   "currency": "USD",
   "passengerCount": 1
@@ -66,7 +62,6 @@ Idempotency-Key: {{$uuid}}
 
 {
   "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-  "bookingVersion": 0,
   "totalAmount": 0,
   "currency": "X",
   "passengerCount": 0
@@ -78,36 +73,19 @@ Content-Type: application/json
 
 {
   "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-  "bookingVersion": 1,
   "totalAmount": 125.500,
   "currency": "USD",
   "passengerCount": 2
 }
 
-### Cancel a booking: raises BookingCancelled (both workers, same queues).
-### Version 2 is newer than the confirmation, so Notifications sends the notice.
+### Cancel a booking: raises BookingCancelled (both workers, same queues)
 POST {{host}}/v1/bookings/{{pnr}}/cancellation
 Content-Type: application/json
 Idempotency-Key: {{$uuid}}
 
 {
   "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-  "bookingVersion": 2,
   "reason": "Customer request"
-}
-
-### Out-of-order demo: a confirmation with an older version (1) after the
-### cancellation (2). Reporting records it; Notifications skips it as stale.
-POST {{host}}/v1/bookings/{{pnr}}/confirmation
-Content-Type: application/json
-Idempotency-Key: {{$uuid}}
-
-{
-  "bookingId": "0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90",
-  "bookingVersion": 1,
-  "totalAmount": 125.500,
-  "currency": "USD",
-  "passengerCount": 2
 }
 
 ### Schedule a payment status check: published after Payments:StatusCheckDelay

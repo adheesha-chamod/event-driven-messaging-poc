@@ -11,8 +11,8 @@ public sealed class BookingCancelledHandler(ILogger<BookingCancelledHandler> log
         logger.LogInformation("Received {EventType} (delivery {Delivery}):{NewLine}{Event}",
             context.EventType, context.Delivery, Environment.NewLine, EventJson.Format(message, context));
 
-        logger.LogInformation("Recorded cancellation of booking {Pnr} (version {Version}, {Reason}), event {EventId}",
-            message.Pnr, message.BookingVersion, message.Reason, context.EventId);
+        logger.LogInformation("Recorded cancellation of booking {Pnr} ({Reason}), event {EventId}",
+            message.Pnr, message.Reason, context.EventId);
         return Task.CompletedTask;
     }
 }

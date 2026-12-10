@@ -79,7 +79,7 @@ Confirm a booking with the requests in
 PowerShell:
 
 ```powershell
-Invoke-RestMethod -Method Post -Uri http://localhost:5000/v1/bookings/ABC123/confirmation -ContentType application/json -Headers @{ 'Idempotency-Key' = [guid]::NewGuid() } -Body '{"bookingId":"0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90","bookingVersion":1,"totalAmount":125.5,"currency":"USD","passengerCount":2}'
+Invoke-RestMethod -Method Post -Uri http://localhost:5000/v1/bookings/ABC123/confirmation -ContentType application/json -Headers @{ 'Idempotency-Key' = [guid]::NewGuid() } -Body '{"bookingId":"0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90","totalAmount":125.5,"currency":"USD","passengerCount":2}'
 ```
 
 What to expect:
@@ -93,10 +93,8 @@ What to expect:
   `"isNew": false`, and the workers log nothing new. The same key with a
   different request returns **422**. A new key is a new event, even for the
   same booking.
-- `bookingVersion` is the booking's version, raised by every change. Events
-  can arrive out of order: Notifications skips an event older than one it has
-  handled (no itinerary after a cancellation), while Reporting records every
-  event. The `.http` file has an out-of-order example.
+- Events can arrive out of order; the POC does not handle this (see
+  CLAUDE.md).
 - An invalid request (for example a PNR that isn't 6 upper-case letters or
   digits) returns **400**.
 - Cancelling the booking (`POST /v1/bookings/ABC123/cancellation`, in the

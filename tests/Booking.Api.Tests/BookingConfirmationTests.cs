@@ -41,8 +41,8 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
     private static readonly Guid BookingId = Guid.Parse("0b1f6d2e-6a4f-4f8e-9a51-3d1c2b7e8f90");
 
     private static object Body(
-        decimal totalAmount = 125.5m, string? currency = "USD", int passengerCount = 2, long bookingVersion = 1) =>
-        new { bookingId = BookingId, bookingVersion, totalAmount, currency, passengerCount };
+        decimal totalAmount = 125.5m, string? currency = "USD", int passengerCount = 2) =>
+        new { bookingId = BookingId, totalAmount, currency, passengerCount };
 
     private static string NewPnr() => Guid.NewGuid().ToString("N")[..6].ToUpperInvariant();
 
@@ -81,7 +81,7 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         Assert.True((bool)json["isNew"]!);
         var body = await _db.ScalarAsync<string>("SELECT body FROM outbox_events WHERE id = @id", ("@id", (string)json["eventId"]!));
         var data = CloudEvent.Parse(body!).ReadData<Contracts.BookingConfirmed>();
-        Assert.Equal((pnr, 1L, 125.5m, 2), (data.Pnr, data.BookingVersion, data.TotalAmount, data.PassengerCount));
+        Assert.Equal((pnr, 125.5m, 2), (data.Pnr, data.TotalAmount, data.PassengerCount));
     }
 
     [Fact]
@@ -105,8 +105,8 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
     {
         var pnr = NewPnr();
 
-        var first = await JsonAsync(await ConfirmAsync(pnr, Body(bookingVersion: 1)));
-        var second = await JsonAsync(await ConfirmAsync(pnr, Body(bookingVersion: 2)));
+        var first = await JsonAsync(await ConfirmAsync(pnr));
+        var second = await JsonAsync(await ConfirmAsync(pnr));
 
         Assert.True((bool)first["isNew"]! && (bool)second["isNew"]!);
         Assert.NotEqual((string?)first["eventId"], (string?)second["eventId"]);
@@ -219,9 +219,7 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         { "currency too long", Body(currency: "USDD") },
         { "no currency", Body(currency: null) },
         { "no passengers", Body(passengerCount: 0) },
-        { "too many passengers", Body(passengerCount: 10) },
-        { "no booking version", new { bookingId = BookingId, totalAmount = 1m, currency = "USD", passengerCount = 1 } },
-        { "zero booking version", Body(bookingVersion: 0) }
+        { "too many passengers", Body(passengerCount: 10) }
     };
 
     [Theory]
@@ -273,21 +271,21 @@ public sealed class BookingConfirmationTests(PostgresFixture postgres) : IAsyncL
         var pnr = NewPnr();
 
         var response = await PostAsync(_client, $"/v1/bookings/{pnr}/cancellation",
-            new { bookingId = BookingId, bookingVersion = 3, reason = "Customer request" });
+            new { bookingId = BookingId, reason = "Customer request" });
 
         Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
         var json = await JsonAsync(response);
         Assert.Equal("booking.cancelled.v1", (string?)json["eventType"]);
         Assert.Equal("booking-events", await _db.ScalarAsync<string>("SELECT topic FROM outbox_events WHERE id = @id", ("@id", (string)json["eventId"]!)));
         var body = await _db.ScalarAsync<string>("SELECT body FROM outbox_events WHERE id = @id", ("@id", (string)json["eventId"]!));
-        Assert.Equal(3L, CloudEvent.Parse(body!).ReadData<Contracts.BookingCancelled>().BookingVersion);
+        Assert.Equal(pnr, CloudEvent.Parse(body!).ReadData<Contracts.BookingCancelled>().Pnr);
     }
 
     [Fact]
     public async Task Cancellation_without_an_idempotency_key_is_rejected()
     {
         var response = await PostAsync(_client, $"/v1/bookings/{NewPnr()}/cancellation",
-            new { bookingId = BookingId, bookingVersion = 3, reason = "Customer request" }, key: null);
+            new { bookingId = BookingId, reason = "Customer request" }, key: null);
 
         Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
         Assert.Equal(0, await OutboxCountAsync());
