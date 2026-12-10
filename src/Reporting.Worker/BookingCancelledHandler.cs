@@ -8,6 +8,9 @@ public sealed class BookingCancelledHandler(ILogger<BookingCancelledHandler> log
 {
     public Task HandleAsync(BookingCancelled message, EventContext context, CancellationToken ct)
     {
+        logger.LogInformation("Received {EventType} (delivery {Delivery}):{NewLine}{Event}",
+            context.EventType, context.Delivery, Environment.NewLine, EventJson.Format(message, context));
+
         logger.LogInformation("Recorded cancellation of booking {Pnr} ({Reason}), event {EventId}",
             message.Pnr, message.Reason, context.EventId);
         return Task.CompletedTask;

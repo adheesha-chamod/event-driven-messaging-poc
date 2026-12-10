@@ -11,6 +11,9 @@ public sealed class BookingConfirmedHandler(
 {
     public Task HandleAsync(BookingConfirmed message, EventContext context, CancellationToken ct)
     {
+        logger.LogInformation("Received {EventType} (delivery {Delivery}):{NewLine}{Event}",
+            context.EventType, context.Delivery, Environment.NewLine, EventJson.Format(message, context));
+
         var failPrefix = failureDemo.CurrentValue.FailPnrPrefix;
         if (!string.IsNullOrEmpty(failPrefix) && message.Pnr.StartsWith(failPrefix, StringComparison.Ordinal))
         {
